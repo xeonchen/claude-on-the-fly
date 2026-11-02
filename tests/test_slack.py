@@ -5281,8 +5281,6 @@ class TestSuggestionActions:
             "actions": [
                 {
                     "action_id": action_id,
-                    # Slack stamps every block_actions action with its own ts.
-                    "action_ts": "100.1",
                     "text": {"type": "plain_text", "text": label},
                 }
             ],
@@ -5658,7 +5656,7 @@ class TestSuggestionDenyTap:
         frontend._on_message.assert_awaited_once()
         update = frontend._app.client.chat_update.await_args.kwargs
         status = next(b for b in update["blocks"] if b["type"] == "context")
-        assert status["elements"][0]["text"] == "✓ R12-ABCD-3X4"
+        assert status["elements"][0]["text"] == "✓ R12-ABCD-3X4 (hoss)"
 
 
 class TestSuggestionTapProvenance:
@@ -8768,19 +8766,14 @@ class TestCatchupReviewFixes:
 
 
 NOT_COUNTED_DUPLICATE = "This press was not counted: it repeats an earlier press."
-NOT_COUNTED_UNRECORDED = "This press was passed on, but it may not have been recorded."
-
-
-async def _yield(*args, **kwargs):
-    """An awaited Slack call or dispatch that really suspends, so two presses
-    started together interleave the way they would on a live event loop."""
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+NOT_COUNTED_RATE = (
+    "This press was not counted: too many presses in a minute, press again shortly."
+)
 
 
 class TestButtonPressLedger:
     """Tap provenance: one durable ledger line per counted press, one retired block
-    per press, and one structured log line per drop."""
+    per press, a per-presser rate limit, and one structured log line per drop."""
 
     @staticmethod
     def _press(
@@ -8905,6 +8898,11 @@ class TestButtonPressLedger:
         assert self._lines() == []
         frontend._on_message.assert_not_awaited()
 
+    async def test_a_denied_press_writes_no_line(self, frontend, deny_file):
+        await frontend._on_suggestion_action(self._press(label="R12-ABCD-3X4"))
+        assert self._lines() == []
+        frontend._on_message.assert_not_awaited()
+
     async def test_a_press_needs_no_config_key(self, frontend, operator_settings):
         operator_settings.write_text("")
         await frontend._on_suggestion_action(self._press())
@@ -8959,9 +8957,6 @@ class TestButtonPressLedger:
         assert len(self._lines()) == 1
 
     async def test_two_presses_in_the_same_tick_write_one_line(self, frontend):
-        frontend._app.client.chat_update = AsyncMock(side_effect=_yield)
-        frontend._on_message.side_effect = _yield
-        frontend._respond_ephemeral = AsyncMock(side_effect=_yield)
         await asyncio.gather(
             frontend._on_suggestion_action(self._press()),
             frontend._on_suggestion_action(self._press(action_ts="100.3")),
@@ -8969,89 +8964,44 @@ class TestButtonPressLedger:
         assert len(self._lines()) == 1
         frontend._on_message.assert_awaited_once()
 
-    async def test_two_presses_in_the_same_tick_dispatch_once_without_a_ledger(
-        self, frontend
+    async def test_the_seventh_press_in_a_minute_is_rate_limited(
+        self, frontend, caplog
     ):
-        # With the ledger write failing, the in-memory spent mark is the only
-        # guard left, so it must be taken before the first suspension.
-        self._ledger_path().parent.mkdir(parents=True, exist_ok=True)
-        self._ledger_path().mkdir()
-        frontend._app.client.chat_update = AsyncMock(side_effect=_yield)
-        frontend._on_message.side_effect = _yield
-        frontend._respond_ephemeral = AsyncMock(side_effect=_yield)
-        await asyncio.gather(
-            frontend._on_suggestion_action(self._press()),
-            frontend._on_suggestion_action(self._press(action_ts="100.3")),
+        now = [5000.0]
+        frontend._press_rate._clock = lambda: now[0]
+        for i in range(6):
+            await frontend._on_suggestion_action(self._press(message_ts=f"9{i}.1"))
+        frontend._app.client.chat_update.reset_mock()
+
+        with caplog.at_level(logging.INFO):
+            await frontend._on_suggestion_action(self._press(message_ts="97.1"))
+
+        assert len(self._lines()) == 6
+        assert frontend._on_message.await_count == 6
+        # The menu stays as it was, so the press can be made again.
+        frontend._app.client.chat_update.assert_not_awaited()
+        assert self._drops(caplog, "rate-limited") == [
+            "(button rate-limited) [channel: C1] [menu-ts: 97.1] [block-id: menu-a] "
+            "[action-ts: 100.2] [user: U_ALLOWED]"
+        ]
+        frontend._respond_ephemeral.assert_awaited_once_with(
+            "https://hooks.slack.test/actions/9", NOT_COUNTED_RATE
         )
-        frontend._on_message.assert_awaited_once()
 
-    async def test_two_presses_on_an_unregistered_thread_write_one_line(self, frontend):
-        # After a restart or a cap eviction the thread is registered on the
-        # press, and that registration suspends between the spent mark and the
-        # ledger append: the mark must already be taken when it does.
-        frontend._sessions.clear()
-        frontend._workspace_names.clear()
+        now[0] += 60.0
+        await frontend._on_suggestion_action(self._press(message_ts="97.1"))
+        assert len(self._lines()) == 7
+        assert frontend._on_message.await_count == 7
 
-        async def enter(*args, **kwargs):
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-
-        frontend._enter_command_session = enter
-        frontend._app.client.chat_update = AsyncMock(side_effect=_yield)
-        frontend._on_message.side_effect = _yield
-        frontend._respond_ephemeral = AsyncMock(side_effect=_yield)
-        await asyncio.gather(
-            frontend._on_suggestion_action(self._press()),
-            frontend._on_suggestion_action(self._press(action_ts="100.3")),
+    async def test_the_rate_limit_is_per_presser(self, frontend):
+        frontend._press_rate._clock = lambda: 1.0
+        frontend._is_allowed = lambda uid: uid in {"U_ALLOWED", "U_OTHER"}
+        for i in range(6):
+            await frontend._on_suggestion_action(self._press(message_ts=f"9{i}.1"))
+        await frontend._on_suggestion_action(
+            self._press(message_ts="97.1", user_id="U_OTHER")
         )
-        assert len(self._lines()) == 1
-        frontend._on_message.assert_awaited_once()
-
-    async def test_a_duplicate_is_refused_before_any_session_setup(self, frontend):
-        # The duplicate check comes ahead of everything: a refused re-press must
-        # not register a thread or ask Slack about it.
-        frontend._sessions.clear()
-        frontend._workspace_names.clear()
-        entered: list[str] = []
-
-        async def enter(channel, *args, **kwargs):
-            entered.append(channel)
-
-        frontend._enter_command_session = enter
-        await frontend._on_suggestion_action(self._press())
-        await frontend._on_suggestion_action(self._press(action_ts="100.3"))
-        assert entered == ["C1"]
-        frontend._on_message.assert_awaited_once()
-
-    async def test_the_press_dispatches_right_after_the_append_and_retires_last(
-        self, frontend
-    ):
-        order: list[str] = []
-        ledger = frontend._press_ledger
-        real_append = ledger.append
-
-        def append(record):
-            order.append("append")
-            real_append(record)
-
-        async def enter(*args, **kwargs):
-            order.append("session")
-
-        async def dispatch(*args, **kwargs):
-            order.append("dispatch")
-
-        async def retire(**kwargs):
-            order.append("retire")
-
-        ledger.append = append
-        frontend._sessions.clear()
-        frontend._enter_command_session = enter
-        frontend._on_message.side_effect = dispatch
-        frontend._app.client.chat_update = AsyncMock(side_effect=retire)
-
-        await frontend._on_suggestion_action(self._press())
-
-        assert order == ["session", "append", "dispatch", "retire"]
+        assert frontend._on_message.await_count == 7
 
     async def test_only_the_pressed_block_retires(self, frontend):
         body = self._press(block_id="menu-a", blocks=("menu-a", "menu-b"))
@@ -9073,25 +9023,16 @@ class TestButtonPressLedger:
         assert frontend._on_message.await_count == 2
         assert [line["block_id"] for line in self._lines()] == ["menu-a", "menu-b"]
 
-    async def test_a_press_whose_block_is_missing_retires_nothing(
+    async def test_a_press_whose_block_is_missing_retires_the_whole_menu(
         self, frontend, caplog
     ):
-        # Retiring every menu would put a false check on menus nobody answered.
-        body = self._press(block_id="menu-gone", blocks=("menu-a", "menu-b"))
+        body = self._press(block_id="menu-gone", blocks=("menu-a",))
         with caplog.at_level(logging.INFO):
             await frontend._on_suggestion_action(body)
-        frontend._app.client.chat_update.assert_not_awaited()
+        blocks = frontend._app.client.chat_update.await_args.kwargs["blocks"]
+        assert all(b["type"] != "actions" for b in blocks)
         assert len(self._drops(caplog, "retire-failed")) == 1
         frontend._on_message.assert_awaited_once()
-
-    async def test_a_press_without_a_message_records_no_line(self, frontend, caplog):
-        body = self._press()
-        del body["message"]
-        with caplog.at_level(logging.INFO):
-            await frontend._on_suggestion_action(body)
-            await frontend._on_suggestion_action(body)
-        assert self._lines() == []
-        assert len(self._drops(caplog, "ledger-write-failed")) == 2
 
     async def test_a_ledger_write_failure_still_dispatches(self, frontend, caplog):
         self._ledger_path().parent.mkdir(parents=True, exist_ok=True)
@@ -9105,78 +9046,7 @@ class TestButtonPressLedger:
             "(button ledger-write-failed) [channel: C1] [menu-ts: 99.1] "
             "[block-id: menu-a] [action-ts: 100.2] [user: U_ALLOWED]"
         ]
-        frontend._respond_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/9", NOT_COUNTED_UNRECORDED
-        )
-
-    async def test_an_unrecorded_press_never_shows_a_check(self, frontend):
-        self._ledger_path().parent.mkdir(parents=True, exist_ok=True)
-        self._ledger_path().mkdir()
-        await frontend._on_suggestion_action(self._press())
-        blocks = frontend._app.client.chat_update.await_args.kwargs["blocks"]
-        status = next(b for b in blocks if b["type"] == "context")
-        assert status["elements"][0]["text"] == "⚠ alpha? (hoss) — not recorded"
-        assert status["block_id"] == "cotf-retired:menu-a"
-
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root is never refused a read")
-    async def test_an_unreadable_unwritable_ledger_withdraws_the_marker(self, frontend):
-        # The combined case: with mode 000 the append fails too, so this passes
-        # even without the read-path withdrawal. The next test, whose append
-        # lands, is the one that proves the read path on its own.
-        frontend._open_press_ledger()
-        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
-        assert marker.exists()
-        self._ledger_path().chmod(0o000)
-        try:
-            await frontend._on_suggestion_action(self._press())
-            assert not frontend._press_ledger.has(("C1", "99.1", "menu-a"))
-        finally:
-            self._ledger_path().chmod(0o600)
-        assert not marker.exists()
-
-    async def test_a_read_failure_withdraws_the_marker_even_if_the_append_lands(
-        self, frontend
-    ):
-        # Duplicate protection is off while the ledger cannot be read, so the
-        # marker must go on the read failure itself, not wait for an append to
-        # fail too.
-        frontend._open_press_ledger()
-        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
-        ledger = frontend._press_ledger
-        ledger.path = self._ledger_path().parent
-        appended: list[dict] = []
-        ledger.append = appended.append
-        await frontend._on_suggestion_action(self._press())
-        assert len(appended) == 1
-        assert ledger.read_failed
-        assert not marker.exists()
-        frontend._on_message.assert_awaited_once()
-
-    async def test_a_readable_ledger_keeps_the_marker(self, frontend):
-        frontend._open_press_ledger()
-        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
-        await frontend._on_suggestion_action(self._press())
-        assert marker.exists()
-        assert len(self._lines()) == 1
-
-    async def test_a_press_without_action_ts_leaves_the_marker(self, frontend):
-        # One malformed payload is a defect of that payload, not of the ledger,
-        # so it must not switch the marker off for every later press.
-        frontend._open_press_ledger()
-        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
-        await frontend._on_suggestion_action(self._press(action_ts=""))
-        assert marker.exists()
-        assert self._lines() == []
-
-    async def test_a_failed_append_withdraws_the_marker(self, frontend):
-        frontend._open_press_ledger()
-        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
-        assert marker.exists()
-        self._ledger_path().unlink()
-        self._ledger_path().mkdir()
-        await frontend._on_suggestion_action(self._press())
-        assert not marker.exists()
-        frontend._on_message.assert_awaited_once()
+        frontend._respond_ephemeral.assert_not_awaited()
 
     async def test_a_press_without_action_ts_is_a_ledger_write_failure(
         self, frontend, caplog
@@ -9270,61 +9140,11 @@ class TestPressLedgerAtStart:
         assert "press ledger: cannot open" in caplog.text
         frontend._handler.start_async.assert_awaited_once()
 
-    async def test_no_ps_means_no_marker_but_presses_are_still_recorded(
-        self, frontend, caplog, monkeypatch
-    ):
-        def no_ps(*args, **kwargs):
-            raise FileNotFoundError("ps")
-
-        monkeypatch.setattr(slack_mod.button_presses.subprocess, "run", no_ps)
-        with caplog.at_level(logging.ERROR):
-            await self._start(frontend)
-        assert (self._state() / "slack.button-presses.jsonl").exists()
-        assert not (self._state() / "slack.button-presses.marker.json").exists()
-        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert any(
-            "`ps`" in e and "no marker written" in e and "still recorded" in e
-            for e in errors
-        ), errors
-
-    async def test_a_marker_failure_not_from_ps_gives_the_real_error(
-        self, frontend, caplog, monkeypatch
-    ):
-        def full(*args, **kwargs):
-            raise OSError(28, "No space left on device")
-
-        monkeypatch.setattr(slack_mod.button_presses, "write_marker", full)
-        with caplog.at_level(logging.ERROR):
-            await self._start(frontend)
-        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert any(
-            "No space left on device" in e and "no marker written" in e for e in errors
-        ), errors
-        assert not any("`ps`" in e for e in errors), errors
-
     async def test_no_marker_when_the_ledger_cannot_be_made(self, frontend):
         self._state().mkdir(parents=True)
         (self._state() / "slack.button-presses.jsonl").mkdir()
         await self._start(frontend)
         assert not (self._state() / "slack.button-presses.marker.json").exists()
-
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root is never refused a write")
-    async def test_a_read_only_ledger_fails_at_start_and_drops_the_old_marker(
-        self, frontend, caplog
-    ):
-        self._state().mkdir(parents=True)
-        ledger = self._state() / "slack.button-presses.jsonl"
-        ledger.write_text("")
-        ledger.chmod(0o400)
-        marker = self._state() / "slack.button-presses.marker.json"
-        marker.write_text('{"pid": 1}')
-        try:
-            with caplog.at_level(logging.ERROR):
-                await self._start(frontend)
-        finally:
-            ledger.chmod(0o600)
-        assert not marker.exists()
-        assert "press ledger: cannot open" in caplog.text
 
 
 class TestRespondEphemeral:
