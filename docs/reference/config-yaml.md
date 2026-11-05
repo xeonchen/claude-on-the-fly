@@ -577,6 +577,18 @@ a grant. The journal preserves reply suppression across restart. A compaction
 (automatic or `$compact`), a slash command and a picker run have no source
 reaction and leave the next message's suppression flag in place.
 
+`owner_senders` narrows only the entrances named in its row. Ordinary messages,
+suggestion buttons, and the continue and replay buttons still follow `allowed_senders`.
+A refused `job_command` gets a short notice in place, except from a bot, which is refused
+with a log line alone so the notice cannot start a loop with it. An approval click from
+anyone else leaves the prompt pending, and the prompt is posted in the thread that asked,
+so an owner who cannot see that thread cannot answer it and it runs out as a denial.
+Only an absent key leaves the entrances open. A key that is present but yields no usable
+ID (a mapping, a null, blanks, a blank `SLACK_OWNER_SENDER_IDS`), or a settings file that
+cannot be read, admits nobody and logs an ERROR, so a broken value never opens them.
+An owner must also be on `allowed_senders` to use the job trigger, because messages pass
+that check first; the slash command, shortcut, picker and approval buttons do not need it.
+
 ## `telegram`
 
 | Key | Type / default | Effect | Lifecycle |
