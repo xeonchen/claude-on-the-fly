@@ -41,9 +41,14 @@ _EXHAUSTED_CODES = frozenset(
     }
 )
 _EXHAUSTED_MESSAGES = re.compile(
-    r"^(?:you(?:'|’)?ve hit your (?:usage )?limit(?:[.\s]|$)"
-    r"|your credit balance is too low(?:[.\s]|$)"
-    r"|credit balance is too low(?:[.\s]|$)"
+    r"^(?:you(?:'|’)?ve hit your (?:(?:usage |usage credit |individual (?:spend|usage) "
+    r"|session |5-hour |weekly |opus |sonnet |fable |monthly spend "
+    r"|(?:org|channel)(?:'|’)s monthly (?:spend|usage) )?limit"
+    r"|team(?:'|’)s shared budget)(?:[.\s]|$)"
+    r"|you(?:'|’)?re out of usage credits(?:[.\s]|$)"
+    r"|your org is out of usage(?:[.\s]|$)"
+    r"|your credit balance is too low\b"
+    r"|credit balance (?:is )?too low\b"
     r"|you exceeded your current quota, please check your plan and billing details)",
     re.IGNORECASE,
 )
