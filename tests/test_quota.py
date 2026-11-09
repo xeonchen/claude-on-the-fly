@@ -16,6 +16,35 @@ from claude_on_the_fly import quota
         "You've hit your usage limit. Please try again tomorrow.",
         "You've hit your limit. Resets at 5pm.",
         "Your credit balance is too low to access the Anthropic API.",
+        "You've hit your individual spend limit",
+        "You've hit your individual spend limit. Ask your admin to raise it.",
+        "you’ve hit your INDIVIDUAL spend limit",
+        "Credit balance too low · Add funds",
+        "Credit balance too low - Add funds: https://example.com/billing",
+        "credit balance too low.  add funds",
+        "Credit balance too low·Add funds",
+        "Credit balance too low: add funds",
+        "Credit balance too low",
+        "Your credit balance is too low, add funds to continue",
+        # Seen in Claude Code result text.
+        "You've hit your individual spend limit · run /usage-credits to raise it",
+        "You've hit your session limit · resets 1:40pm",
+        # Built by Claude Code from the same "You've hit your <name>" template.
+        "You've hit your 5-hour limit · resets 6pm",
+        "You've hit your weekly limit · resets Mon 9am",
+        "You've hit your Opus limit · resets Mon 9am",
+        "You've hit your Sonnet limit · resets Mon 9am",
+        "You've hit your Fable limit · resets Mon 9am",
+        "You've hit your usage credit limit · resets 6pm",
+        "You've hit your individual usage limit",
+        "You've hit your monthly spend limit · ask an admin",
+        "You've hit your org's monthly spend limit · ask an admin",
+        "You’ve hit your org’s monthly usage limit",
+        "You've hit your channel's monthly spend limit",
+        "You've hit your channel's monthly usage limit",
+        "You've hit your team's shared budget · ask an admin",
+        "You're out of usage credits · resets 6pm",
+        "Your org is out of usage · add funds to continue",
     ],
 )
 def test_explicit_provider_exhaustion(failure):
@@ -32,6 +61,18 @@ def test_explicit_provider_exhaustion(failure):
         "401 Unauthorized",
         "403 Forbidden",
         "The document says: You've hit your usage limit.",
+        "The banner said You've hit your individual spend limit today.",
+        "I saw Credit balance too low · Add funds in the logs.",
+        "spend limit",
+        "individual spend limit reached",
+        "add funds",
+        "Add funds to continue",
+        "API Error: Server is temporarily limiting requests (not your usage limit)"
+        " · Rate limited",
+        "You've hit your stride today",
+        "You've hit your weekly limits page",
+        "The note says You're out of usage credits.",
+        "credit balance too lowly rated",
         {"type": "rate_limit_error", "message": "Try again shortly"},
         {"code": {"unknown": "shape"}},
         None,
@@ -198,6 +239,15 @@ def test_authentication_rejection_wins_over_quota_message(authentication):
     assert not quota.provider_exhausted(
         {**authentication, "message": "You've hit your limit."}
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["You've hit your individual spend limit", "Credit balance too low · Add funds"],
+)
+@pytest.mark.parametrize("authentication", [{"status": 401}, {"status_code": 403}])
+def test_authentication_rejection_wins_over_spend_messages(authentication, message):
+    assert not quota.provider_exhausted({**authentication, "message": message})
 
 
 @pytest.mark.parametrize(
