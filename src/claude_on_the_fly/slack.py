@@ -4115,7 +4115,10 @@ class SlackFrontend(Frontend):
             command = direct_forward.resolve_command()
             if command is None:
                 return
-            if sender_id == self._user_id or sender_id in self._direct_forward_skip:
+            if (
+                sender_id in (self._user_id, direct_forward.SLACKBOT_ID)
+                or sender_id in self._direct_forward_skip
+            ):
                 return
             thread_ts = event.get("thread_ts") or ""
             in_own_thread = bool(thread_ts) and (
@@ -4181,6 +4184,8 @@ class SlackFrontend(Frontend):
             sender_name=await self._resolve_sender(sender_id),
             channel_type=channel_type,
             replayed=replayed,
+            forwards=_extract_forwards(event),
+            extra=_flatten_primary_content(event),
         )
         await direct_forward.run(command, payload)
 
