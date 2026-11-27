@@ -32,6 +32,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from claude_on_the_fly import (
     button_presses,
     checks,
+    direct_forward,
     logs,
     settings,
     shared_room,
@@ -1143,6 +1144,18 @@ def _session_key(channel: str, thread_ts: str | None) -> int:
     return int(hashlib.sha256(raw.encode()).hexdigest()[:16], 16)
 
 
+class _ConversationLookupError(Exception):
+    """conversations.info failed in a way that does not answer membership.
+
+    `error_class` names the failure without any message content: the exception
+    type, plus Slack's error code for an API error.
+    """
+
+    def __init__(self, error_class: str) -> None:
+        super().__init__(error_class)
+        self.error_class = error_class
+
+
 def _log_catchup_failure(task: asyncio.Task) -> None:
     """Log a catch-up task's exception, which nothing else reads."""
     if task.cancelled():
@@ -1470,6 +1483,9 @@ class SlackFrontend(Frontend):
         # The catch-up a Socket Mode `hello` starts. Held so it is not
         # collected mid-run, and so a test can await it.
         self._hello_task: asyncio.Task | None = None
+        # In-flight `slack.direct_forward_command` runs, held so they are not
+        # collected mid-run. Never awaited by the message path.
+        self._forward_tasks: set[asyncio.Task] = set()
         # From the Socket Mode `hello` frame. Catch-up skips this app's posts.
         self._app_id = ""
         self._sessions: OrderedDict[int, tuple[str, str | None]] = OrderedDict()
@@ -3121,6 +3137,16 @@ class SlackFrontend(Frontend):
         isn't in. Cache definitive answers briefly; unexpected API failures fail
         closed and are not cached.
         """
+        try:
+            return await self._bot_conversation(channel)
+        except _ConversationLookupError as exc:
+            logger.warning("is_bot_conversation: %s: %s", channel, exc.__cause__)
+            return False
+
+    async def _bot_conversation(self, channel: str) -> bool:
+        """`_is_bot_conversation`, but a failed lookup raises rather than
+        answering False, for a caller that must tell "no" from "could not tell".
+        """
         cached = self._own_dm.get(channel)
         now = time.monotonic()
         if cached is not None and cached[1] > now:
@@ -3131,16 +3157,109 @@ class SlackFrontend(Frontend):
             ch = info["channel"]
             result = bool(ch.get("is_im") or ch.get("is_mpim"))
         except SlackApiError as exc:
-            if exc.response.get("error") in ("channel_not_found", "not_in_channel"):
+            code = exc.response.get("error")
+            if code in ("channel_not_found", "not_in_channel"):
                 result = False
             else:
-                logger.warning("is_bot_conversation: %s: %s", channel, exc)
-                return False
+                raise _ConversationLookupError(f"SlackApiError:{code}") from exc
         except Exception as exc:
-            logger.warning("is_bot_conversation: %s: %s", channel, exc)
-            return False
+            raise _ConversationLookupError(type(exc).__name__) from exc
         self._own_dm[channel] = (result, now + self._own_dm_ttl)
         return result
+
+    def _start_direct_forward(
+        self,
+        event: dict,
+        *,
+        sender_id: str,
+        channel: str,
+        channel_type: str,
+        ts: str,
+        replayed: bool,
+    ) -> None:
+        """Hand a message addressed to the bot to `slack.direct_forward_command`.
+
+        Runs before the sender filters and never holds up the message: the
+        membership lookup and the command both run in a task. See
+        `direct_forward` for what counts as addressed. Any failure here is
+        logged and swallowed, so the forward can never stop a turn.
+        """
+        try:
+            command = direct_forward.resolve_command()
+            if command is None:
+                return
+            if sender_id == self._user_id or sender_id in self._direct_forward_skip:
+                return
+            thread_ts = event.get("thread_ts") or ""
+            in_own_thread = bool(thread_ts) and (
+                event.get("parent_user_id") == self._user_id
+                or thread_ts in self._our_sent_timestamps
+            )
+            reason = direct_forward.addressed(
+                channel_type=channel_type,
+                text=event.get("text", ""),
+                own_id=self._user_id,
+                ts=ts,
+                thread_ts=thread_ts,
+                in_own_thread=in_own_thread,
+            )
+            if reason is None:
+                return
+            task = asyncio.create_task(
+                self._direct_forward(
+                    command,
+                    event,
+                    reason=reason,
+                    sender_id=sender_id,
+                    channel=channel,
+                    channel_type=channel_type,
+                    replayed=replayed,
+                )
+            )
+        except Exception:
+            logger.exception("direct forward: could not start for %s/%s", channel, ts)
+            return
+        self._forward_tasks.add(task)
+        task.add_done_callback(self._forward_tasks.discard)
+        task.add_done_callback(direct_forward.log_task_failure)
+
+    async def _direct_forward(
+        self,
+        command: str,
+        event: dict,
+        *,
+        reason: str,
+        sender_id: str,
+        channel: str,
+        channel_type: str,
+        replayed: bool,
+    ) -> None:
+        if reason in direct_forward.DM_TYPES and self._is_bot_token:
+            # A bot-token install also receives the authorizing user's own DMs
+            # with other people. Only the bot's own are forwarded; when that
+            # cannot be told, nothing is, and the command gets an alert instead.
+            try:
+                ours = await self._bot_conversation(channel)
+            except _ConversationLookupError as exc:
+                await direct_forward.run(
+                    command, direct_forward.alert_payload(channel, exc.error_class)
+                )
+                return
+            if not ours:
+                return
+        payload = direct_forward.message_payload(
+            event,
+            reason=reason,
+            sender_id=sender_id,
+            sender_name=await self._resolve_sender(sender_id),
+            channel_type=channel_type,
+            replayed=replayed,
+        )
+        await direct_forward.run(command, payload)
+
+    @property
+    def _direct_forward_skip(self) -> set[str]:
+        return self._senders(direct_forward.SKIP_SENDERS_SETTING, None)
 
     async def _on_socket_message(
         self, client: object, message: dict, raw: str | None
@@ -3318,6 +3437,21 @@ class SlackFrontend(Frontend):
             len(forwards),
             fwd_refs,
         )
+
+        if not is_bot_post:
+            # Before the block and allow lists on purpose: the operator's
+            # forward covers everyone who addresses the bot, including senders
+            # those lists keep from running a turn. It never waits. `source`,
+            # not `event`: a button replay adds a routing mention the sender
+            # never typed.
+            self._start_direct_forward(
+                source,
+                sender_id=sender_id,
+                channel=channel,
+                channel_type=channel_type,
+                ts=ts,
+                replayed=replayed,
+            )
 
         if is_trusted_bot:
             policy = self._bot_policy(bot_id)
