@@ -10041,18 +10041,27 @@ class TestSharedRoomSend:
         # The reply kept its own suggestions object untouched.
         assert response.suggestions == ["Ask Borealis", "Retry"]
 
-    async def test_clean_suggestion_labels_stay(self, frontend):
+    async def test_clean_suggestion_labels_do_not_render_outside_the_owners_dm(
+        self, frontend
+    ):
+        """Clean labels pass the hold, but a group room is not the owner's DM:
+        TestSuggestionsOnlyInTheOwnersDm. The reply itself still posts."""
         await frontend.send(7, Response(body="Done.", suggestions=["Retry"]))
         (post,) = self._posts(frontend)
-        assert "Retry" in json.dumps(post["blocks"])
+        assert post["channel"] == "G1"
+        assert "Retry" not in json.dumps(post["blocks"])
 
-    async def test_an_owner_only_room_keeps_matching_labels(self, frontend):
+    async def test_an_owner_only_room_is_not_held_and_shows_no_labels(self, frontend):
+        """Only the owner reads the room, so nothing is held; it is still not
+        the owner's 1:1 DM, so no buttons render."""
         frontend._app.client.conversations_members.return_value = {
             "members": ["U_SELF", "U_OWN"]
         }
         await frontend.send(7, Response(body="Done.", suggestions=["Ask Borealis"]))
         (post,) = self._posts(frontend)
-        assert "Ask Borealis" in json.dumps(post["blocks"])
+        assert post["channel"] == "G1"
+        assert "Done." in post["text"]
+        assert "Ask Borealis" not in json.dumps(post["blocks"])
 
     async def test_a_room_with_only_the_owner_is_untouched(self, frontend):
         frontend._app.client.conversations_members.return_value = {
@@ -10323,6 +10332,90 @@ class TestTapInASharedRoom:
         frontend._tap_turns.add((self.ROOM, "7.0"))
         frontend._forget_session(chat_id)
         assert frontend._tap_turns == set()
+
+
+class TestSuggestionsOnlyInTheOwnersDm:
+    """With an owner list, suggestion buttons render only in an owner's 1:1 DM
+    with the bot: the DM a held reply goes to. Anywhere else a reply carries
+    none, whoever can read the room and whatever the labels say."""
+
+    LABELS = ["Retry", "Show me more"]
+
+    @pytest.fixture(autouse=True)
+    def _owner(self, frontend, monkeypatch):
+        monkeypatch.delenv("SLACK_SHARED_ROOM_HOLD_NAMES", raising=False)
+        monkeypatch.delenv("SLACK_SHARED_ROOM_HOLD_PATTERNS", raising=False)
+        frontend._pinned_owner_sender_ids = {"U_OWN"}
+        client = frontend._app.client
+        client.chat_postMessage.return_value = {"ok": True, "ts": "9.9"}
+        client.conversations_open = AsyncMock(return_value={"channel": {"id": "D_OWN"}})
+
+    @staticmethod
+    def _labels(frontend) -> list[str]:
+        blocks = frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+        return [
+            element["text"]["text"]
+            for block in blocks
+            if block["type"] == "actions"
+            for element in block["elements"]
+        ]
+
+    async def _send(self, frontend, channel: str, kind: dict) -> list[str]:
+        frontend._app.client.conversations_info.return_value = {"channel": kind}
+        frontend._remember_session(11, channel, "1.0")
+        await frontend.send(11, Response(body="Done.", suggestions=self.LABELS))
+        return self._labels(frontend)
+
+    async def test_the_owners_dm_shows_them(self, frontend):
+        assert await self._send(frontend, "D_OWN", {"is_im": True}) == self.LABELS
+
+    @pytest.mark.parametrize(
+        ("channel", "kind"),
+        [
+            ("G_GROUP_DM", {"is_mpim": True}),
+            ("G_PRIVATE", {"is_private": True}),
+            ("C_PUBLIC", {"is_private": False}),
+            ("D_COLLEAGUE", {"is_im": True}),
+        ],
+        ids=["group-dm", "private-channel", "public-channel", "colleague-dm"],
+    )
+    async def test_any_other_room_shows_none(self, frontend, channel, kind):
+        assert await self._send(frontend, channel, kind) == []
+
+    async def test_a_room_only_the_owner_reads_shows_none(self, frontend):
+        """Only the owner's 1:1 DM counts, not every room no colleague reads."""
+        frontend._app.client.conversations_members.return_value = {
+            "members": ["U_SELF", "U_OWN"]
+        }
+        assert await self._send(frontend, "G_GROUP_DM", {"is_mpim": True}) == []
+
+    async def test_with_the_hold_on_a_shared_room_shows_none(
+        self, frontend, monkeypatch
+    ):
+        monkeypatch.setenv("SLACK_SHARED_ROOM_HOLD_NAMES", "Borealis")
+        frontend._app.client.conversations_members.return_value = {
+            "members": ["U_SELF", "U_OWN", "U_COLLEAGUE"]
+        }
+        assert await self._send(frontend, "G_GROUP_DM", {"is_mpim": True}) == []
+        posted = frontend._app.client.chat_postMessage.call_args.kwargs
+        assert posted["channel"] == "G_GROUP_DM"
+        assert "Done." in posted["blocks"][0]["text"]
+
+    async def test_no_dm_to_be_found_shows_none(self, frontend):
+        frontend._app.client.conversations_open.side_effect = Exception("boom")
+        assert await self._send(frontend, "D_OWN", {"is_im": True}) == []
+
+    async def test_no_owner_list_keeps_them_everywhere(self, frontend):
+        frontend._pinned_owner_sender_ids = None
+        assert await self._send(frontend, "G_GROUP_DM", {"is_mpim": True}) == (
+            self.LABELS
+        )
+        frontend._app.client.conversations_open.assert_not_awaited()
+
+    async def test_a_reply_without_buttons_reads_no_dm(self, frontend):
+        frontend._remember_session(11, "G_GROUP_DM", "1.0")
+        await frontend.send(11, Response(body="Done."))
+        frontend._app.client.conversations_open.assert_not_awaited()
 
 
 class TestSharedRoomPrompt:

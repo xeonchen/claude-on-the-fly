@@ -3927,6 +3927,13 @@ class SlackFrontend(Frontend):
                     )
                     response = replace(response, suggestions=[])
                     break
+        if response.suggestions and not await self._shows_suggestions(channel):
+            logger.info(
+                "slack %s/%s => suggestions dropped outside an owner's DM",
+                channel,
+                thread_ts,
+            )
+            response = replace(response, suggestions=[])
         logger.info("slack %s/%s => %s", channel, thread_ts, logs.redact(response.body))
 
         messages = _reply_messages(response.body, response)
@@ -4860,6 +4867,18 @@ class SlackFrontend(Frontend):
         if not self._owner_list_in_force:
             return frozenset()
         return frozenset(self._owner_sender_ids)
+
+    async def _shows_suggestions(self, channel: str) -> bool:
+        """Whether a reply into `channel` may carry suggestion buttons.
+
+        A tap sends the button's label as the next turn, so a button is a one-press
+        approval of text the agent wrote. With `slack.owner_senders` set, buttons
+        render only in an owner's 1:1 DM with the bot, the same DM a held reply
+        goes to; a list that yields no DM renders them nowhere. With no list, every
+        room keeps them, as before."""
+        if not self._owner_list_in_force:
+            return True
+        return channel in await self._rooms.owner_dm_channels()
 
     async def _shared_room(
         self, channel: str
