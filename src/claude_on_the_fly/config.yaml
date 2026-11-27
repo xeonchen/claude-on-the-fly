@@ -629,7 +629,7 @@ slack:
   # blocked_senders and allowed_senders, so it also sees the senders they drop. It is
   # started and not waited for. Unset or empty, nothing is handed over.
   # direct_forward_command: /path/to/forward-script
-  # Senders it never hands over, for example yourself. The bot itself is always skipped.
+  # Senders it never hands over, for example yourself. The bot and Slackbot always are.
   # direct_forward_skip_senders: [U012ABCDEF]
   # What a reply may not say where someone besides an owner can read it (a channel, a
   # group DM, a colleague's DM with the bot). A reply naming one of these, matching one
