@@ -108,6 +108,8 @@ class TestSelects:
             "text": "hello",
             "files": [],
             "replayed": False,
+            "shared": [],
+            "extra": "",
         }
         # The allowlist still drops it: forwarding runs no turn.
         fe._on_message.assert_not_awaited()
@@ -207,6 +209,62 @@ class TestSelects:
         await _ingest(fe, _event(channel="D1", channel_type="im"))
         assert forwarded[0][1]["sender_name"] == COLLEAGUE
 
+    async def test_a_shared_message_rides_along_and_a_typed_quote_does_not(
+        self, fe, forwarded
+    ):
+        await _ingest(
+            fe,
+            _event(
+                channel="D1",
+                channel_type="im",
+                text="> my own quote\nsee this",
+                attachments=[
+                    {
+                        "channel_id": "C9",
+                        "ts": "50.5",
+                        "author_name": "bob",
+                        "text": "the shared words",
+                    }
+                ],
+                blocks=[
+                    {
+                        "type": "rich_text",
+                        "elements": [
+                            {
+                                "type": "rich_text_quote",
+                                "elements": [{"type": "text", "text": "my own quote"}],
+                            }
+                        ],
+                    }
+                ],
+            ),
+        )
+        payload = forwarded[0][1]
+        assert payload["shared"] == [
+            {"channel": "C9", "ts": "50.5", "author": "bob", "text": "the shared words"}
+        ]
+        # The text field is not empty, so block content is not repeated.
+        assert payload["extra"] == ""
+
+    async def test_block_only_content_rides_along_when_the_text_is_empty(
+        self, fe, forwarded
+    ):
+        await _ingest(
+            fe,
+            _event(
+                channel="D1",
+                channel_type="im",
+                text="",
+                blocks=[
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": "only in blocks"},
+                    }
+                ],
+            ),
+        )
+        assert "only in blocks" in forwarded[0][1]["extra"]
+
 
 # ---------------------------------------------------------------------------
 # What is not
@@ -244,6 +302,16 @@ class TestExcludes:
     async def test_configured_skip_senders(self, fe, forwarded, sender):
         await _ingest(fe, _event(channel="D1", channel_type="im", user=sender))
         assert forwarded == []
+
+    async def test_slackbot_is_skipped_with_no_skip_list(
+        self, fe, forwarded, monkeypatch
+    ):
+        monkeypatch.delenv(direct_forward.SKIP_SENDERS_SETTING)
+        await _ingest(fe, _event(channel="D1", channel_type="im", user=SLACKBOT))
+        assert forwarded == []
+        # ...and the list being empty is what lets everyone else through.
+        await _ingest(fe, _event(channel="D1", channel_type="im", user=OWNER, ts="2.0"))
+        assert [p["sender"] for _, p in forwarded] == [OWNER]
 
     async def test_the_bot_itself(self, fe, forwarded):
         await _ingest(

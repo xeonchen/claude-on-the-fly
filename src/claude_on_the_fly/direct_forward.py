@@ -17,9 +17,14 @@ message goes on to run a turn. Addressed directly means:
 - but a reply in a thread the bot opened counts only when it mentions the bot:
   answering the bot's own post is a conversation the bot already holds.
 
-Senders on `slack.direct_forward_skip_senders`, and the bot itself, are never
-handed over. Bot posts without a user (`bot_message`) are not either: they are
-filtered earlier, on the trusted-bot path.
+Senders on `slack.direct_forward_skip_senders`, the bot itself and Slackbot are
+never handed over. Bot posts without a user (`bot_message`) are not either: an
+untrusted one is dropped before the hook, and a trusted one reaches it and is
+passed over there, since no person addressed the bot.
+
+A message's shared messages ("Share message", with their room and ts) ride
+along in `shared`, and when its text field is empty, its block and attachment
+content rides in `extra`.
 
 The command is started and not waited for: the event loop does not block on it,
 and its exit status is only logged. It is started in its own session, so a
@@ -52,6 +57,10 @@ SKIP_SENDERS_SETTING = "SLACK_DIRECT_FORWARD_SKIP_SENDER_IDS"
 # Conversation types where every message is addressed to the bot, once the bot
 # is known to be in the conversation.
 DM_TYPES = frozenset({"im", "mpim"})
+
+# Slack's own system user. It posts reminders and notices, never on anyone's
+# behalf, so it is skipped like the bot itself, whatever the skip list says.
+SLACKBOT_ID = "USLACKBOT"
 
 
 def resolve_command() -> str | None:
@@ -92,8 +101,26 @@ def message_payload(
     sender_name: str,
     channel_type: str,
     replayed: bool,
+    forwards: list[dict] | None = None,
+    extra: str = "",
 ) -> dict:
-    """The JSON object a forwarded message hands the command."""
+    """The JSON object a forwarded message hands the command.
+
+    `forwards` are the frontend's parsed shared/quoted messages; only those
+    naming the message they came from (a real share) are carried, since a
+    quote typed into the message is already in its text. `extra` is carried
+    only when the text field is empty.
+    """
+    shared = [
+        {
+            "channel": str(f.get("channel_id") or ""),
+            "ts": str(f.get("ts") or ""),
+            "author": str(f.get("author_name") or ""),
+            "text": str(f.get("text") or ""),
+        }
+        for f in forwards or []
+        if f.get("channel_id") or f.get("ts")
+    ]
     files = [
         str(f.get("name") or f.get("title") or "")
         for f in event.get("files") or []
@@ -111,6 +138,8 @@ def message_payload(
         "text": event.get("text", ""),
         "files": [name for name in files if name],
         "replayed": replayed,
+        "shared": shared,
+        "extra": "" if event.get("text") else extra,
     }
 
 
