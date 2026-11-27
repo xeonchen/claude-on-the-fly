@@ -10177,6 +10177,154 @@ class TestSharedRoomSend:
         assert caplog.text.count("[unclosed") == 1
 
 
+class TestTapInASharedRoom:
+    """A turn a suggestion tap started never posts its reply into a room someone
+    besides an owner can read: it is held, exactly as a reply naming internals is.
+
+    The case behind it: a tap in a group DM with colleagues ran a turn whose
+    reply relayed a request to them, though the text named nothing internal."""
+
+    ROOM = "G1"
+    THREAD = "1.0"
+    MENU_TS = "99.1"
+    LABEL = "請 Alex 確認他來建"
+    RELAY = (
+        "Alex，想請你確認一下：這個項目由你來建立，可以嗎？"
+        "如果可以，我們這週就照這個方向進行，細節我會再補在這串。" * 3
+    )
+
+    @pytest.fixture(autouse=True)
+    def _rules(self, frontend, monkeypatch):
+        monkeypatch.setenv("SLACK_SHARED_ROOM_HOLD_NAMES", "Borealis,Desk")
+        monkeypatch.delenv("SLACK_SHARED_ROOM_HOLD_PATTERNS", raising=False)
+        monkeypatch.delenv("SLACK_SHARED_ROOM_PEOPLE", raising=False)
+        frontend._pinned_owner_sender_ids = {"U_OWN"}
+        frontend._pinned_allowed_user_ids = {"U_ALLOWED", "U_OWN"}
+        client = frontend._app.client
+        client.chat_postMessage.return_value = {"ok": True, "ts": "9.9"}
+        client.chat_update = AsyncMock(return_value={"ok": True})
+        client.reactions_add = AsyncMock()
+        client.reactions_remove = AsyncMock()
+        client.conversations_open = AsyncMock(return_value={"channel": {"id": "D_OWN"}})
+        client.conversations_members.return_value = {
+            "members": ["U_SELF", "U_OWN", "U_COLLEAGUE"]
+        }
+        client.conversations_info.return_value = {"channel": {"is_mpim": True}}
+        frontend._set_status = AsyncMock()
+
+    def _chat(self, frontend) -> int:
+        chat_id = _session_key(self.ROOM, self.THREAD)
+        frontend._workspace_names[chat_id] = f"mpim/{self.ROOM}"
+        frontend._remember_session(chat_id, self.ROOM, self.THREAD)
+        return chat_id
+
+    def _tap(self) -> dict:
+        return TestSuggestionActions._tap(
+            label=self.LABEL,
+            user_id="U_OWN",
+            channel=self.ROOM,
+            thread_ts=self.THREAD,
+        )
+
+    def _posts(self, frontend) -> list[dict]:
+        return [c.kwargs for c in frontend._app.client.chat_postMessage.call_args_list]
+
+    async def _tap_and_start(self, frontend) -> int:
+        chat_id = self._chat(frontend)
+        await frontend._on_suggestion_action(self._tap())
+        frontend._on_message.assert_awaited_once()
+        await frontend.notify_start(chat_id)
+        frontend._app.client.chat_postMessage.reset_mock()
+        return chat_id
+
+    async def test_replay_of_a_tap_relaying_to_colleagues_ends_held(self, frontend):
+        chat_id = await self._tap_and_start(frontend)
+        assert await frontend.send(chat_id, Response(body=self.RELAY)) == []
+        room, dm = self._posts(frontend)
+        assert room == {
+            "channel": self.ROOM,
+            "text": "收到，處理中，有結果會再回覆。",
+            "thread_ts": self.THREAD,
+        }
+        assert dm["channel"] == "D_OWN"
+        assert self.RELAY in dm["text"]
+        assert "suggestion-button tap" in dm["text"]
+
+    async def test_a_tap_where_only_the_owner_reads_posts(self, frontend):
+        frontend._app.client.conversations_members.return_value = {
+            "members": ["U_SELF", "U_OWN"]
+        }
+        chat_id = await self._tap_and_start(frontend)
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        (post,) = self._posts(frontend)
+        assert post["channel"] == self.ROOM
+        assert self.RELAY in post["blocks"][0]["text"]
+
+    async def test_a_typed_turn_in_the_same_room_still_posts(self, frontend):
+        chat_id = self._chat(frontend)
+        frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
+        await frontend.notify_start(chat_id)
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        (post,) = self._posts(frontend)
+        assert post["channel"] == self.ROOM
+
+    async def test_the_mark_ends_with_the_turn(self, frontend):
+        chat_id = await self._tap_and_start(frontend)
+        await frontend.notify_complete(chat_id)
+        assert frontend._tap_turns == set()
+        # The next turn in the thread, typed, posts as before.
+        frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
+        await frontend.notify_start(chat_id)
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        (post,) = self._posts(frontend)
+        assert post["channel"] == self.ROOM
+
+    async def test_the_mark_survives_a_restart(self, frontend):
+        chat_id = self._chat(frontend)
+        await frontend._on_suggestion_action(self._tap())
+        route = frontend.route_for(chat_id)
+        assert route["via"] == "button"
+        assert route["message_ts"] == self.MENU_TS
+        # A fresh process: the tables are empty, the journaled route is not.
+        frontend._tap_turns.clear()
+        frontend._pending_msg.clear()
+        frontend._sessions.clear()
+        frontend.restore_route(chat_id, route)
+        await frontend.notify_start(chat_id)
+        frontend._app.client.chat_postMessage.reset_mock()
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        room, dm = self._posts(frontend)
+        assert room["text"] == "收到，處理中，有結果會再回覆。"
+        assert dm["channel"] == "D_OWN"
+
+    async def test_a_typed_turn_journals_no_mark(self, frontend):
+        chat_id = self._chat(frontend)
+        frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
+        assert "via" not in frontend.route_for(chat_id)
+        frontend.restore_route(chat_id, {"channel": self.ROOM, "message_ts": "6.0"})
+        assert frontend._tap_turns == set()
+
+    async def test_a_retired_tap_turn_leaves_the_next_turn_alone(self, frontend):
+        chat_id = self._chat(frontend)
+        await frontend._on_suggestion_action(self._tap())
+        await frontend.retire_failed_turn(
+            chat_id, {"channel": self.ROOM, "message_ts": self.MENU_TS}
+        )
+        frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
+        await frontend.notify_start(chat_id)
+        frontend._app.client.chat_postMessage.reset_mock()
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        (post,) = self._posts(frontend)
+        assert post["channel"] == self.ROOM
+
+    async def test_forgetting_the_session_drops_its_marks(self, frontend):
+        chat_id = await self._tap_and_start(frontend)
+        frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "7.0"))
+        frontend._tap_turns.add((self.ROOM, "7.0"))
+        frontend._forget_session(chat_id)
+        assert frontend._tap_turns == set()
+
+
 class TestSharedRoomPrompt:
     """The prompt line appears only where someone besides an owner can read."""
 
