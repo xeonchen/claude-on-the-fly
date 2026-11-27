@@ -364,7 +364,12 @@ class TestNeverBlocks:
             return 0
 
         monkeypatch.setattr(direct_forward, "run", slow)
-        await fe._ingest_event(_event(channel="D3", channel_type="im", user=ALLOWED))
+        # Bounded: a message path that waited for the forward would hang here
+        # forever, so it must fail as a timeout instead.
+        await asyncio.wait_for(
+            fe._ingest_event(_event(channel="D3", channel_type="im", user=ALLOWED)),
+            timeout=5,
+        )
         # The turn was handed off while the forward is still in flight.
         fe._on_message.assert_awaited_once()
         await started.wait()
