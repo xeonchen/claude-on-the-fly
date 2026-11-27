@@ -10280,7 +10280,7 @@ class TestTapInASharedRoom:
     async def test_the_mark_ends_with_the_turn(self, frontend):
         chat_id = await self._tap_and_start(frontend)
         await frontend.notify_complete(chat_id)
-        assert frontend._tap_turns == set()
+        assert not frontend._tap_turns
         # The next turn in the thread, typed, posts as before.
         frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
         await frontend.notify_start(chat_id)
@@ -10311,7 +10311,7 @@ class TestTapInASharedRoom:
         frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "5.0"))
         assert "via" not in frontend.route_for(chat_id)
         frontend.restore_route(chat_id, {"channel": self.ROOM, "message_ts": "6.0"})
-        assert frontend._tap_turns == set()
+        assert not frontend._tap_turns
 
     async def test_a_retired_tap_turn_leaves_the_next_turn_alone(self, frontend):
         chat_id = self._chat(frontend)
@@ -10329,9 +10329,51 @@ class TestTapInASharedRoom:
     async def test_forgetting_the_session_drops_its_marks(self, frontend):
         chat_id = await self._tap_and_start(frontend)
         frontend._pending_msg.setdefault(chat_id, deque()).append((self.ROOM, "7.0"))
-        frontend._tap_turns.add((self.ROOM, "7.0"))
+        frontend._tap_turns[(self.ROOM, "7.0")] += 1
         frontend._forget_session(chat_id)
-        assert frontend._tap_turns == set()
+        assert not frontend._tap_turns
+
+    async def test_no_owner_list_never_holds_a_tap(self, frontend):
+        """Without an owner list even the owner's own DM counts as shared and
+        there is no DM to hold into: a held reply would be lost. Nothing
+        configured holds nothing."""
+        frontend._pinned_owner_sender_ids = None
+        client = frontend._app.client
+        client.conversations_info.return_value = {"channel": {"is_im": True}}
+        client.conversations_members.return_value = {"members": ["U_SELF", "U_OWN"]}
+        chat_id = await self._tap_and_start(frontend)
+        assert await frontend.send(chat_id, Response(body="ok, done")) == []
+        (post,) = self._posts(frontend)
+        assert post["channel"] == self.ROOM
+        assert "ok, done" in post["blocks"][0]["text"]
+
+    async def test_a_tap_is_held_with_no_hold_rules(self, frontend, monkeypatch):
+        """The tap hold does not depend on the hold names or patterns."""
+        monkeypatch.delenv("SLACK_SHARED_ROOM_HOLD_NAMES")
+        chat_id = await self._tap_and_start(frontend)
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        room, dm = self._posts(frontend)
+        assert room["text"] == "收到，處理中，有結果會再回覆。"
+        assert dm["channel"] == "D_OWN"
+        assert self.RELAY in dm["text"]
+
+    async def test_two_taps_on_one_menu_each_keep_their_hold(self, frontend):
+        """Two buttons on one message (block ids B1, B2) queue two turns with
+        the same key; the first finishing must not unmark the second."""
+        chat_id = self._chat(frontend)
+        for block_id in ("B1", "B2"):
+            body = self._tap()
+            body["actions"][0]["block_id"] = block_id
+            await frontend._on_suggestion_action(body)
+        assert frontend._on_message.await_count == 2
+        await frontend.notify_start(chat_id)
+        await frontend.notify_complete(chat_id)
+        await frontend.notify_start(chat_id)
+        frontend._app.client.chat_postMessage.reset_mock()
+        await frontend.send(chat_id, Response(body=self.RELAY))
+        room, dm = self._posts(frontend)
+        assert room["text"] == "收到，處理中，有結果會再回覆。"
+        assert dm["channel"] == "D_OWN"
 
 
 class TestSuggestionsOnlyInTheOwnersDm:

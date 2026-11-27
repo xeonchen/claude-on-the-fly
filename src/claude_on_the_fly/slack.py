@@ -11,7 +11,7 @@ import math
 import random
 import re
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -1532,8 +1532,10 @@ class SlackFrontend(Frontend):
         # The (channel, menu ts) a tap queued as its turn's message, from the tap
         # until that turn completes or is retired. `send` holds such a turn's
         # reply out of a shared room; `route_for` journals the mark, so a turn
-        # resumed after a restart is still known to be a tap.
-        self._tap_turns: set[tuple[str, str]] = set()
+        # resumed after a restart is still known to be a tap. A count, not a set:
+        # two taps on one menu (different block ids) queue two turns with the
+        # same key, and the first to finish must not unmark the second.
+        self._tap_turns: Counter[tuple[str, str]] = Counter()
         self._in_flight: dict[int, tuple[str, str]] = {}
         self._in_flight_reply_suppressed: dict[int, bool] = {}
         # session -> (channel, ts, body) of the running turn's progress messages,
@@ -2099,7 +2101,7 @@ class SlackFrontend(Frontend):
             # Appended in replay order, because notify_start pops from the left.
             self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
             if route.get("via") == "button":
-                self._tap_turns.add((channel, message_ts))
+                self._tap_turns[(channel, message_ts)] += 1
 
     def _forget_session(self, session_id: int) -> None:
         """Drop every per-session dict entry for one thread. All of this state
@@ -2119,11 +2121,12 @@ class SlackFrontend(Frontend):
         self._mention_taggers.pop(session_id, None)
         for key in [key for key in self._untagged_msgs if key[0] == session_id]:
             self._untagged_msgs.pop(key)
-        self._tap_turns.difference_update(self._pending_msg.pop(session_id, None) or ())
+        for key in self._pending_msg.pop(session_id, None) or ():
+            self._untap(key)
         self._pending_reply_suppressed.pop(session_id, None)
         in_flight = self._in_flight.pop(session_id, None)
         if in_flight is not None:
-            self._tap_turns.discard(in_flight)
+            self._untap(in_flight)
         self._in_flight_reply_suppressed.pop(session_id, None)
 
     # --- Lifecycle ---
@@ -2538,7 +2541,7 @@ class SlackFrontend(Frontend):
         # turn's reactions with its own message instead of the next one's.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
         self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
-        self._tap_turns.add((channel, ts))
+        self._tap_turns[(channel, ts)] += 1
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
         # retire, the one slow Slack call, goes last.
@@ -3906,10 +3909,6 @@ class SlackFrontend(Frontend):
         if checking is not None:
             rules, room = checking
             reason = shared_room.check(response.body, rules, room)
-            if reason is None and self._in_flight.get(chat_id) in self._tap_turns:
-                # A tap is one press on text the agent wrote. Whatever the turn
-                # it starts says, it is not the owner's word to the people here.
-                reason = TAP_HOLD_REASON
             if reason is not None:
                 return await self._hold_reply(
                     chat_id, channel, thread_ts, response, reason
@@ -3927,6 +3926,10 @@ class SlackFrontend(Frontend):
                     )
                     response = replace(response, suggestions=[])
                     break
+        if await self._holds_tap_turn(chat_id, channel):
+            return await self._hold_reply(
+                chat_id, channel, thread_ts, response, TAP_HOLD_REASON
+            )
         if response.suggestions and not await self._shows_suggestions(channel):
             logger.info(
                 "slack %s/%s => suggestions dropped outside an owner's DM",
@@ -4640,8 +4643,8 @@ class SlackFrontend(Frontend):
                 del pending[index]
                 if suppressed is not None and index < len(suppressed):
                     del suppressed[index]
-        # A retired tap keeps its `_tap_turns` mark (one tuple, rare): the menu
-        # behind it is spent, so no later turn can carry the same key.
+        # A retired tap keeps its `_tap_turns` mark (one count, rare): only
+        # another tap on the same spent menu could carry the same key.
         if self._in_flight.get(chat_id) == target:
             await self.notify_complete(chat_id)
             return
@@ -4727,7 +4730,7 @@ class SlackFrontend(Frontend):
         if not in_flight:
             logger.debug("notify_complete: no in-flight msg for chat_id=%s", chat_id)
             return
-        self._tap_turns.discard(in_flight)
+        self._untap(in_flight)
         channel, ts = in_flight
         await self._unreact(channel, ts, RUNNING_EMOJI)
 
@@ -4867,6 +4870,29 @@ class SlackFrontend(Frontend):
         if not self._owner_list_in_force:
             return frozenset()
         return frozenset(self._owner_sender_ids)
+
+    async def _holds_tap_turn(self, chat_id: int, channel: str) -> bool:
+        """Whether the turn in flight was started by a tap in a room someone
+        besides an owner can read, so its reply must not post there.
+
+        A tap is one press on text the agent wrote: whatever the turn it starts
+        says, it is not the owner's word to the people in the room. Independent of
+        the hold names and patterns, but only with `slack.owner_senders` set:
+        without it every room with a human counts as shared and there is no
+        owner DM to hold into, so nothing configured holds nothing."""
+        in_flight = self._in_flight.get(chat_id)
+        if in_flight is None or not self._tap_turns[in_flight]:
+            return False
+        if not self._owner_list_in_force:
+            return False
+        return await self._rooms.is_shared(channel)
+
+    def _untap(self, key: tuple[str, str]) -> None:
+        """Drop one tap mark on `key`; the key goes when its last mark does."""
+        if self._tap_turns[key] > 1:
+            self._tap_turns[key] -= 1
+        else:
+            self._tap_turns.pop(key, None)
 
     async def _shows_suggestions(self, channel: str) -> bool:
         """Whether a reply into `channel` may carry suggestion buttons.
