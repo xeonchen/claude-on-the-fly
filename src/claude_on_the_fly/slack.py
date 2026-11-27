@@ -690,6 +690,9 @@ JOB_LIST_LIMIT = 10
 # the spent set only grows on marks that failed; the cap bounds it regardless.
 # An evicted press is still a duplicate: the press ledger remembers it.
 SUGGESTION_SPENT_CAP = 500
+# Why a tap turn's reply was held out of a shared room, as `shared_room.held_notice`
+# names it to the owner: "matched <this>".
+TAP_HOLD_REASON = "a turn started by a suggestion-button tap"
 # The one line a presser sees, only them, for a press that dispatched nothing.
 PRESS_NOT_COUNTED = {
     "duplicate": "This press was not counted: it repeats an earlier press.",
@@ -1526,6 +1529,11 @@ class SlackFrontend(Frontend):
         # synchronous guard that stops a re-tap from sending twice, and the press
         # ledger is its durable half across a restart or a cap eviction.
         self._spent_menus: dict[tuple[str, str, str], None] = {}
+        # The (channel, menu ts) a tap queued as its turn's message, from the tap
+        # until that turn completes or is retired. `send` holds such a turn's
+        # reply out of a shared room; `route_for` journals the mark, so a turn
+        # resumed after a restart is still known to be a tap.
+        self._tap_turns: set[tuple[str, str]] = set()
         self._in_flight: dict[int, tuple[str, str]] = {}
         self._in_flight_reply_suppressed: dict[int, bool] = {}
         # session -> (channel, ts, body) of the running turn's progress messages,
@@ -2008,6 +2016,8 @@ class SlackFrontend(Frontend):
             # The newest entry is this turn's: the frontend appends it before
             # dispatching, so `route_for` runs after that append.
             route["message_ts"] = pending[-1][1]
+            if pending[-1] in self._tap_turns:
+                route["via"] = "button"
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
             route["workspace"] = workspace
@@ -2088,6 +2098,8 @@ class SlackFrontend(Frontend):
         if isinstance(message_ts, str) and message_ts:
             # Appended in replay order, because notify_start pops from the left.
             self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
+            if route.get("via") == "button":
+                self._tap_turns.add((channel, message_ts))
 
     def _forget_session(self, session_id: int) -> None:
         """Drop every per-session dict entry for one thread. All of this state
@@ -2107,9 +2119,11 @@ class SlackFrontend(Frontend):
         self._mention_taggers.pop(session_id, None)
         for key in [key for key in self._untagged_msgs if key[0] == session_id]:
             self._untagged_msgs.pop(key)
-        self._pending_msg.pop(session_id, None)
+        self._tap_turns.difference_update(self._pending_msg.pop(session_id, None) or ())
         self._pending_reply_suppressed.pop(session_id, None)
-        self._in_flight.pop(session_id, None)
+        in_flight = self._in_flight.pop(session_id, None)
+        if in_flight is not None:
+            self._tap_turns.discard(in_flight)
         self._in_flight_reply_suppressed.pop(session_id, None)
 
     # --- Lifecycle ---
@@ -2524,6 +2538,7 @@ class SlackFrontend(Frontend):
         # turn's reactions with its own message instead of the next one's.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
         self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
+        self._tap_turns.add((channel, ts))
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
         # retire, the one slow Slack call, goes last.
@@ -3891,6 +3906,10 @@ class SlackFrontend(Frontend):
         if checking is not None:
             rules, room = checking
             reason = shared_room.check(response.body, rules, room)
+            if reason is None and self._in_flight.get(chat_id) in self._tap_turns:
+                # A tap is one press on text the agent wrote. Whatever the turn
+                # it starts says, it is not the owner's word to the people here.
+                reason = TAP_HOLD_REASON
             if reason is not None:
                 return await self._hold_reply(
                     chat_id, channel, thread_ts, response, reason
@@ -4614,6 +4633,8 @@ class SlackFrontend(Frontend):
                 del pending[index]
                 if suppressed is not None and index < len(suppressed):
                     del suppressed[index]
+        # A retired tap keeps its `_tap_turns` mark (one tuple, rare): the menu
+        # behind it is spent, so no later turn can carry the same key.
         if self._in_flight.get(chat_id) == target:
             await self.notify_complete(chat_id)
             return
@@ -4699,6 +4720,7 @@ class SlackFrontend(Frontend):
         if not in_flight:
             logger.debug("notify_complete: no in-flight msg for chat_id=%s", chat_id)
             return
+        self._tap_turns.discard(in_flight)
         channel, ts = in_flight
         await self._unreact(channel, ts, RUNNING_EMOJI)
 
