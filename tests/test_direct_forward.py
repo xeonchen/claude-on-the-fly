@@ -264,6 +264,23 @@ class TestSelects:
             ),
         )
         assert "only in blocks" in forwarded[0][1]["extra"]
+        # With a text field, the same blocks are not sent twice.
+        await _ingest(
+            fe,
+            _event(
+                channel="D1",
+                channel_type="im",
+                ts="100.2",
+                text="typed",
+                blocks=[
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": "only in blocks"},
+                    }
+                ],
+            ),
+        )
+        assert forwarded[1][1]["extra"] == ""
 
 
 # ---------------------------------------------------------------------------
