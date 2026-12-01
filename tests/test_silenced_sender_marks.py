@@ -1,0 +1,399 @@
+"""A silenced sender's mark stays with the message it belongs to.
+
+The bridge keeps one "reply suppressed" mark per pending message and used to
+hand it to whichever turn started next. A turn that answers no message -- the
+compaction queued ahead of a message, a slash command, the skill picker -- then
+took the message's mark, and the message's own reply went out. That is how a
+silenced sender's room got a post on 2026-11-05 (ticket a4e0).
+
+These run the real Slack frontend and the real orchestrator end to end, with
+the Slack client and the agent replaced by mocks: nothing here opens a socket,
+and the tokens are fake.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from claude_on_the_fly import agent
+from claude_on_the_fly import orchestrator as orch_mod
+from claude_on_the_fly.agent import Compaction, Response
+from claude_on_the_fly.approvals import ApprovalRequest
+from claude_on_the_fly.orchestrator import Orchestrator, Turn
+from claude_on_the_fly.slack import SlackFrontend, _session_key
+from claude_on_the_fly.turns import MAX_REPLAYS
+
+ROOM = "D0SILENTROOM"
+THREAD = "1790000000.000100"
+SILENT = "U0SILENT"
+SPEAKER = "U0SPEAKER"
+POSTING_METHODS = ("chat_postMessage", "chat_postEphemeral", "files_upload_v2")
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    """Journal and workspaces in tmp, and no real credential reachable."""
+    monkeypatch.setattr(orch_mod, "DATA_DIR", tmp_path)
+    for name in (
+        "SLACK_APP_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_TOKEN",
+        "SLACK_USER_TOKEN",
+        "JOBS_SLACK_TOKEN",
+        "SLACK_SILENT_SENDER_IDS",
+        "COTF_AUTO_COMPACT_PCT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _frontend(token: str = "xoxp-fake") -> SlackFrontend:
+    with patch("claude_on_the_fly.slack.AsyncApp") as app_cls:
+        app = MagicMock()
+        client = MagicMock()
+        for name in (
+            "chat_postEphemeral",
+            "chat_update",
+            "files_upload_v2",
+            "reactions_add",
+            "reactions_remove",
+            "assistant_threads_setStatus",
+            "users_info",
+            "conversations_members",
+        ):
+            setattr(client, name, AsyncMock(return_value={"ok": True}))
+        client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "9.9"})
+        client.conversations_info = AsyncMock(
+            return_value={"ok": True, "channel": {"id": ROOM, "is_im": True}}
+        )
+        client.conversations_replies = AsyncMock(return_value={"messages": []})
+        client.conversations_history = AsyncMock(return_value={"messages": []})
+        app.client = client
+        app_cls.return_value = app
+        fe = SlackFrontend(
+            app_token="xapp-fake",
+            token=token,
+            user_id="UBOT",
+            allowed_user_ids={"*"},
+            silent_sender_ids={SILENT},
+        )
+    fe._resolve_sender = AsyncMock(return_value="someone")  # type: ignore[method-assign]
+    fe._resolve_session_metadata = AsyncMock()  # type: ignore[method-assign]
+    return fe
+
+
+def _event(user: str, ts: str, text: str = "hello") -> dict:
+    return {
+        "type": "message",
+        "user": user,
+        "text": text,
+        "channel": ROOM,
+        "channel_type": "im",
+        "ts": ts,
+        "thread_ts": THREAD,
+    }
+
+
+def _posts(fe: SlackFrontend) -> list[str]:
+    """The text of every post into the room, of any kind."""
+    client = fe._app.client
+    found = []
+    for name in POSTING_METHODS:
+        for call in getattr(client, name).await_args_list:
+            if call.kwargs.get("channel") == ROOM:
+                found.append(str(call.kwargs.get("text", "")))
+    return found
+
+
+def _wired() -> tuple[SlackFrontend, Orchestrator]:
+    fe = _frontend()
+    orch = Orchestrator(fe, "slack")
+    fe._on_message = orch.on_message
+    fe.set_orchestrator(orch)
+    return fe, orch
+
+
+SESSION = _session_key(ROOM, THREAD)
+
+
+async def _settle(orch: Orchestrator) -> None:
+    while any(not task.done() for task in orch._running.values()):
+        await asyncio.gather(*orch._running.values(), return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# Criterion 4: the 11/05 incident, end to end
+# ---------------------------------------------------------------------------
+
+
+async def test_a_silenced_message_that_triggers_auto_compaction_posts_nothing():
+    fe, orch = _wired()
+    orch._auto_compact_pct = 60
+    orch._context[SESSION] = (650_000, 1_000_000)
+    run = AsyncMock(return_value=Response(body="Relayed it to the owner."))
+    compact = AsyncMock(
+        return_value=Compaction(
+            ok=True, pre_tokens=650_000, conversation_tokens_after=20_000
+        )
+    )
+    with patch.object(agent, "run", run), patch.object(agent, "compact", compact):
+        await fe._ingest_event(_event(SILENT, "1790000000.000200"))
+        await _settle(orch)
+
+    compact.assert_awaited_once()
+    run.assert_awaited_once()
+    assert _posts(fe) == []
+
+
+async def test_an_ordinary_message_that_triggers_auto_compaction_gets_only_its_reply():
+    """The compaction is maintenance queued for the daemon's sake: its summary
+    is logged, not posted, so the person sees their answer and nothing else."""
+    fe, orch = _wired()
+    orch._auto_compact_pct = 60
+    orch._context[SESSION] = (650_000, 1_000_000)
+    run = AsyncMock(return_value=Response(body="Here is the answer."))
+    compact = AsyncMock(
+        return_value=Compaction(
+            ok=True, pre_tokens=650_000, conversation_tokens_after=20_000
+        )
+    )
+    with patch.object(agent, "run", run), patch.object(agent, "compact", compact):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200"))
+        await _settle(orch)
+
+    posts = _posts(fe)
+    assert len(posts) == 1
+    assert "Here is the answer." in posts[0]
+
+
+# ---------------------------------------------------------------------------
+# Criterion 7: a turn takes the mark of the message it answers, or none
+# ---------------------------------------------------------------------------
+
+
+async def test_a_turn_that_answers_no_message_does_not_take_a_silenced_mark():
+    """A slash-command turn queued before a silenced message, but started after
+    it arrived, must neither swallow its own answer nor release the silenced one.
+    Only the slash command's answer is posted."""
+    fe, orch = _wired()
+    gate = asyncio.Event()
+    replies = iter(["first answer", "slash answer", "silenced answer"])
+
+    async def run(*args, **kwargs):
+        body = next(replies)
+        if body == "first answer":
+            await gate.wait()
+        return Response(body=body)
+
+    with patch.object(agent, "run", side_effect=run):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "go"))
+        # The slash command's own route: a turn with no message behind it.
+        await orch.on_message(SESSION, "/some-skill")
+        await fe._ingest_event(_event(SILENT, "1790000000.000300", "fyi"))
+        gate.set()
+        await _settle(orch)
+
+    posts = _posts(fe)
+    assert not any("silenced answer" in post for post in posts)
+    assert any("slash answer" in post for post in posts)
+    assert any("first answer" in post for post in posts)
+
+
+async def test_notify_start_takes_the_named_message_mark_not_the_head():
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SPEAKER, "1790000000.000200"))
+    await fe._ingest_event(_event(SILENT, "1790000000.000300"))
+    second = fe._on_message.await_args_list[1].kwargs["message"]
+
+    await fe.notify_start(SESSION, message=second)
+
+    assert fe._in_flight_reply_suppressed[SESSION] is True
+    assert fe._in_flight[SESSION] == (ROOM, "1790000000.000300")
+    assert list(fe._pending_msg[SESSION]) == [(ROOM, "1790000000.000200")]
+    assert list(fe._pending_reply_suppressed[SESSION]) == [False]
+
+
+async def test_notify_start_for_no_message_leaves_every_mark_in_place():
+    """Not 'an empty queue means silenced': a turn with no message is told so,
+    and it takes nothing whether the queue is empty or not."""
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SILENT, "1790000000.000300"))
+
+    await fe.notify_start(SESSION, message="")
+
+    assert SESSION not in fe._in_flight
+    assert fe._in_flight_reply_suppressed.get(SESSION, False) is False
+    assert list(fe._pending_reply_suppressed[SESSION]) == [True]
+
+
+async def test_a_silenced_compact_command_posts_nothing():
+    fe, orch = _wired()
+    compact = AsyncMock(
+        return_value=Compaction(
+            ok=True, pre_tokens=650_000, conversation_tokens_after=20_000
+        )
+    )
+    with patch.object(agent, "compact", compact):
+        await fe._ingest_event(_event(SILENT, "1790000000.000200", "$compact"))
+        await _settle(orch)
+
+    compact.assert_awaited_once()
+    assert _posts(fe) == []
+
+
+# ---------------------------------------------------------------------------
+# Criterion 8: a restart keeps the mark
+# ---------------------------------------------------------------------------
+
+
+async def test_a_replayed_silenced_message_is_not_answered():
+    before = _frontend()
+    orch_before = Orchestrator(before, "slack")
+    accepted: list[tuple[int, str, dict]] = []
+
+    async def accept(chat_id, text, **kwargs):
+        # Journaled and queued, never started: what a stop leaves behind.
+        accepted.append((chat_id, text, kwargs))
+        orch_before._journal_turn(
+            chat_id, Turn(text, source_event=kwargs.get("source_event"))
+        )
+
+    before._on_message = accept
+    await before._ingest_event(_event(SILENT, "1790000000.000200", "fyi"))
+    assert len(accepted) == 1
+
+    after, orch_after = _wired()
+    run = AsyncMock(return_value=Response(body="Relayed it to the owner."))
+    with patch.object(agent, "run", run):
+        replayed, nudged = await orch_after.resume_pending()
+        await _settle(orch_after)
+
+    assert (replayed, nudged) == (1, 0)
+    run.assert_awaited_once()
+    assert _posts(after) == []
+
+
+async def test_a_replayed_ordinary_message_is_still_answered():
+    before = _frontend()
+    orch_before = Orchestrator(before, "slack")
+
+    async def accept(chat_id, text, **kwargs):
+        orch_before._journal_turn(
+            chat_id, Turn(text, source_event=kwargs.get("source_event"))
+        )
+
+    before._on_message = accept
+    await before._ingest_event(_event(SPEAKER, "1790000000.000200", "question"))
+
+    after, orch_after = _wired()
+    run = AsyncMock(return_value=Response(body="Here is the answer."))
+    with patch.object(agent, "run", run):
+        await orch_after.resume_pending()
+        await _settle(orch_after)
+
+    posts = _posts(after)
+    assert len(posts) == 1 and "Here is the answer." in posts[0]
+
+
+def test_the_journaled_route_carries_the_mark_and_restoring_it_puts_it_back():
+    fe = _frontend()
+    fe._remember_session(SESSION, ROOM, THREAD)
+    fe._pending_msg[SESSION] = deque([(ROOM, "1790000000.000200")])
+    fe._pending_reply_suppressed[SESSION] = deque([True])
+    route = fe.route_for(SESSION)
+
+    fresh = _frontend()
+    message = fresh.restore_route(SESSION, route)
+
+    assert message
+    assert list(fresh._pending_msg[SESSION]) == [(ROOM, "1790000000.000200")]
+    assert list(fresh._pending_reply_suppressed[SESSION]) == [True]
+
+
+# ---------------------------------------------------------------------------
+# The approval card, during a silenced turn
+# ---------------------------------------------------------------------------
+
+
+async def _started_turn(user: str) -> SlackFrontend:
+    """A bot-token frontend with `user`'s message in flight."""
+    fe = _frontend(token="xoxb-fake")
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(user, "1790000000.000200"))
+    message = fe._on_message.await_args.kwargs["message"]
+    await fe.notify_start(SESSION, message=message)
+    return fe
+
+
+def _approval() -> ApprovalRequest:
+    return ApprovalRequest(kind="host", subject="example.com:443", detail="d")
+
+
+async def test_a_silenced_turn_posts_no_approval_card_and_is_denied():
+    """Denied, not routed anywhere else: the card names what the agent asked
+    for, and a silenced turn's room must not see it."""
+    fe = await _started_turn(SILENT)
+
+    granted = await asyncio.wait_for(fe.ask_approval(_approval(), SESSION), 2)
+
+    assert granted is False
+    assert _posts(fe) == []
+    assert fe._pending_approvals == {}
+
+
+async def test_an_ordinary_turn_still_gets_its_approval_card():
+    fe = await _started_turn(SPEAKER)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(fe.ask_approval(_approval(), SESSION), 0.2)
+
+    assert len(fe._app.client.chat_postMessage.await_args_list) == 1
+
+
+# ---------------------------------------------------------------------------
+# Offer-back after a restart
+# ---------------------------------------------------------------------------
+
+
+async def _offered_back(user: str) -> SlackFrontend:
+    """Journal `user`'s message as a turn past its replay limit, then restart:
+    the next start offers it back instead of replaying it."""
+    before = _frontend()
+    orch_before = Orchestrator(before, "slack")
+
+    async def accept(chat_id, text, **kwargs):
+        orch_before._journal_turn(
+            chat_id,
+            Turn(text, source_event=kwargs.get("source_event")),
+            replays=MAX_REPLAYS,
+        )
+
+    before._on_message = accept
+    await before._ingest_event(_event(user, "1790000000.000200", "the private text"))
+
+    after, orch_after = _wired()
+    run = AsyncMock(return_value=Response(body="should not run"))
+    with patch.object(agent, "run", run):
+        replayed, nudged = await orch_after.resume_pending()
+        await _settle(orch_after)
+    assert (replayed, nudged) == (0, 1)
+    run.assert_not_awaited()
+    return after
+
+
+async def test_a_silenced_turn_is_not_offered_back_into_the_room():
+    after = await _offered_back(SILENT)
+
+    assert _posts(after) == []
+
+
+async def test_an_ordinary_turn_is_still_offered_back():
+    after = await _offered_back(SPEAKER)
+
+    posts = _posts(after)
+    assert len(posts) == 1 and "the private text" in posts[0]

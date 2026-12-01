@@ -13,13 +13,22 @@ from claude_on_the_fly.source_event import SourceEvent
 
 
 class IncomingMessageHandler(Protocol):
+    """How a frontend hands a turn to the orchestrator.
+
+    `message` is the frontend's own opaque reference to the message this turn
+    answers, or "" for a turn that answers none (a slash command, the skill
+    picker). It comes back unchanged in `notify_start`, so the frontend can
+    pair the turn with that message's bookkeeping rather than with whatever
+    happens to be next in line.
+    """
+
     def __call__(
         self,
         chat_id: int,
         text: str,
         *,
         source_event: SourceEvent | None = None,
-        unmarked: bool = False,
+        message: str = "",
     ) -> Awaitable[None]: ...
 
 
@@ -116,14 +125,19 @@ class Frontend(ABC):
         """
         return {}
 
-    def restore_route(self, chat_id: int, route: dict) -> None:
+    def restore_route(self, chat_id: int, route: dict) -> str | None:
         """Re-register a route read back from the journal, before a replay.
 
         The frontend's own session tables are in memory and empty after a
         restart, so a replayed turn would otherwise run and then have nowhere to
         post. Slack already does exactly this when a suggestion button is tapped
         after a restart; this is the same move from the journal instead of a tap.
+
+        Returns the reference of the message the restored turn answers, the
+        same kind `IncomingMessageHandler` takes as `message`, or None/"" when
+        it answers none. The replayed turn carries it to `notify_start`.
         """
+        return None
 
     async def notify_resumed(self, chat_id: int, count: int) -> None:
         """Signal that pending turns are being picked back up. No-op by default.
@@ -142,15 +156,17 @@ class Frontend(ABC):
     async def retire_failed_turn(self, chat_id: int, route: dict) -> None:
         """Remove only this failed source from frontend queue bookkeeping."""
 
-    async def notify_unmarked_start(self, chat_id: int) -> None:
-        """Start work without consuming a pending user message."""
-        await self.notify_start(chat_id)
-
-    async def notify_start(self, chat_id: int) -> None:
-        """Signal that processing has started for the next pending message.
+    async def notify_start(self, chat_id: int, *, message: str | None = None) -> None:
+        """Signal that processing has started for a turn.
 
         Frontends can use this to transition a queued indicator (e.g.
         :hourglass:) into a processing indicator (e.g. :eyes:). No-op by default.
+
+        `message` names the message this turn answers: the reference the
+        frontend handed over with the turn, or "" when the turn answers none
+        (a slash command, the skill picker, a compaction nobody typed). The
+        orchestrator always passes it. None means the caller did not say, and a
+        frontend may then fall back to the next pending message.
         """
 
     async def notify_complete(self, chat_id: int) -> None:
