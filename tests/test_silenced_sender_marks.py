@@ -293,7 +293,12 @@ async def test_a_replayed_silenced_message_is_not_answered():
         # Journaled and queued, never started: what a stop leaves behind.
         accepted.append((chat_id, text, kwargs))
         orch_before._journal_turn(
-            chat_id, Turn(text, source_event=kwargs.get("source_event"))
+            chat_id,
+            Turn(
+                text,
+                source_event=kwargs.get("source_event"),
+                message=kwargs.get("message", ""),
+            ),
         )
 
     before._on_message = accept
@@ -317,7 +322,12 @@ async def test_a_replayed_ordinary_message_is_still_answered():
 
     async def accept(chat_id, text, **kwargs):
         orch_before._journal_turn(
-            chat_id, Turn(text, source_event=kwargs.get("source_event"))
+            chat_id,
+            Turn(
+                text,
+                source_event=kwargs.get("source_event"),
+                message=kwargs.get("message", ""),
+            ),
         )
 
     before._on_message = accept
@@ -346,6 +356,84 @@ def test_the_journaled_route_carries_the_mark_and_restoring_it_puts_it_back():
     assert message
     assert list(fresh._pending_msg[SESSION]) == [(ROOM, "1790000000.000200")]
     assert list(fresh._pending_reply_suppressed[SESSION]) == [True]
+
+
+async def test_each_turn_journals_its_own_message_when_another_lands_mid_enqueue():
+    """Critic r1 finding 2: `on_message` awaits the compaction's enqueue, which
+    on a busy chat awaits the hourglass reaction. A message ingested during
+    that await was the newest pending entry when the first message's turn was
+    journaled, so the silenced message journaled the other one's ts, unmarked."""
+    fe, orch = _wired()
+    gate = asyncio.Event()
+
+    async def run(*args, **kwargs):
+        await gate.wait()
+        return Response(body="answer")
+
+    silent_ts, other_ts = "1790000000.000300", "1790000000.000400"
+    interleaved = False
+
+    async def reactions_add(**kwargs):
+        nonlocal interleaved
+        if kwargs.get("timestamp") == silent_ts and not interleaved:
+            interleaved = True
+            await fe._ingest_event(_event(SPEAKER, other_ts, "second"))
+        return {"ok": True}
+
+    fe._app.client.reactions_add = AsyncMock(side_effect=reactions_add)
+    with patch.object(agent, "run", side_effect=run):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "first"))
+        orch._auto_compact_pct = 60
+        orch._context[SESSION] = (650_000, 1_000_000)
+        await fe._ingest_event(_event(SILENT, silent_ts, "fyi"))
+        assert interleaved
+        routes = {
+            entry.text.rsplit(" ", 1)[-1]: entry.route
+            for entry in orch._journal.pending()
+        }
+        gate.set()
+        await _settle(orch)
+
+    assert routes["fyi"]["message_ts"] == silent_ts
+    assert routes["fyi"].get("reply_suppressed") is True
+    assert routes["second"]["message_ts"] == other_ts
+    assert "reply_suppressed" not in routes["second"]
+
+
+def test_a_turn_answering_no_message_journals_none():
+    fe = _frontend()
+    fe._remember_session(SESSION, ROOM, THREAD)
+    fe._pending_msg[SESSION] = deque([(ROOM, "1790000000.000200")])
+    fe._pending_reply_suppressed[SESSION] = deque([True])
+
+    route = fe.route_for(SESSION, message="")
+
+    assert "message_ts" not in route
+    assert "reply_suppressed" not in route
+
+
+async def test_an_unknown_reference_journals_suppressed(caplog):
+    """Fails closed: a turn whose message cannot be found is journaled as
+    silenced, so neither a replay nor an offer-back can post for it, and the
+    replayed turn starts withheld."""
+    fe = _frontend()
+    fe._remember_session(SESSION, ROOM, THREAD)
+    fe._pending_msg[SESSION] = deque([(ROOM, "1790000000.000200")])
+    fe._pending_reply_suppressed[SESSION] = deque([False])
+
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
+        route = fe.route_for(SESSION, message=f"{ROOM}:1790000000.999999")
+
+    assert route["reply_suppressed"] is True
+    assert "message_ts" not in route
+    assert any("not pending" in r.getMessage() for r in caplog.records)
+
+    fresh = _frontend()
+    message = fresh.restore_route(SESSION, route)
+    assert message
+    await fresh.notify_start(SESSION, message=message)
+    assert fresh._in_flight_reply_suppressed.get(SESSION) is True
+    fresh._app.client.reactions_add.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +490,11 @@ async def _offered_back(user: str) -> SlackFrontend:
     async def accept(chat_id, text, **kwargs):
         orch_before._journal_turn(
             chat_id,
-            Turn(text, source_event=kwargs.get("source_event")),
+            Turn(
+                text,
+                source_event=kwargs.get("source_event"),
+                message=kwargs.get("message", ""),
+            ),
             replays=MAX_REPLAYS,
         )
 
