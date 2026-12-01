@@ -1154,6 +1154,15 @@ class _ConversationLookupError(Exception):
         self.error_class = error_class
 
 
+def _message_ref(channel: str, ts: str) -> str:
+    """The reference a turn carries for the message it answers.
+
+    Opaque to the orchestrator, which only hands it back in `notify_start`.
+    A channel id has no colon and a ts is digits and a dot, so the pair cannot
+    collide with another pair."""
+    return f"{channel}:{ts}"
+
+
 def _log_catchup_failure(task: asyncio.Task) -> None:
     """Log a catch-up task's exception, which nothing else reads."""
     if task.cancelled():
@@ -1845,6 +1854,15 @@ class SlackFrontend(Frontend):
     def _silent_sender_ids(self) -> set[str]:
         return self._senders("SLACK_SILENT_SENDER_IDS", self._pinned_silent_sender_ids)
 
+    def _is_silenced(self, sender_id: str, bot_id: str | None = None) -> bool:
+        """Whether a turn from this sender gets its final reply withheld. The
+        one test every path that queues a turn for a message uses, so a typed
+        message, a `$compact` and a button press cannot disagree about it."""
+        silent = self._silent_sender_ids
+        return bool(bot_id and bot_id in silent) or bool(
+            sender_id and sender_id in silent
+        )
+
     @property
     def _owner_sender_ids(self) -> set[str]:
         """The ids on the list that can be a Slack id at all.
@@ -2062,6 +2080,19 @@ class SlackFrontend(Frontend):
             route["message_ts"] = pending[-1][1]
             if pending[-1] in self._tap_turns:
                 route["via"] = "button"
+            # Its silenced mark goes with it, or a restart answers a silenced
+            # sender's queued message (ticket a4e0). The two queues are kept the
+            # same length, so the newest mark is the newest message's.
+            suppressed = self._pending_reply_suppressed.get(chat_id) or deque()
+            if len(suppressed) != len(pending):
+                logger.warning(
+                    "route_for: chat_id=%s has %d pending messages and %d marks",
+                    chat_id,
+                    len(pending),
+                    len(suppressed),
+                )
+            elif suppressed[-1]:
+                route["reply_suppressed"] = True
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
             route["workspace"] = workspace
@@ -2113,7 +2144,7 @@ class SlackFrontend(Frontend):
             if isinstance(value, str) and value:
                 table[chat_id] = value
 
-    def restore_route(self, chat_id: int, route: dict) -> None:
+    def restore_route(self, chat_id: int, route: dict) -> str:
         """Re-register a journaled turn so a replay behaves like a fresh message.
 
         The same move `_handle_suggestion_tap` makes for a button pressed after a
@@ -2125,6 +2156,12 @@ class SlackFrontend(Frontend):
         it should be. `notify_start` pops from it to swap the hourglass for eyes,
         and `notify_complete` clears them when the reply lands, so a resumed turn
         gets the same reaction lifecycle as any other and needs no announcement.
+
+        The message's silenced mark comes back beside it, so a silenced sender's
+        replayed message is not answered (ticket a4e0). A route journaled before
+        the mark was recorded carries none, and restores as not silenced, which
+        is what that build did with it too. Returns the message's reference for
+        the replayed turn, or "" when the route names no message.
         """
         channel = route.get("channel")
         if not isinstance(channel, str) or not channel:
@@ -2132,18 +2169,24 @@ class SlackFrontend(Frontend):
                 "slack: pending turn for chat_id=%s has no channel, cannot restore",
                 chat_id,
             )
-            return
+            return ""
         thread_ts = route.get("thread_ts")
         self._remember_session(
             chat_id, channel, thread_ts if isinstance(thread_ts, str) else None
         )
         self._restore_metadata(chat_id, route.get("workspace"))
         message_ts = route.get("message_ts")
-        if isinstance(message_ts, str) and message_ts:
-            # Appended in replay order, because notify_start pops from the left.
-            self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
-            if route.get("via") == "button":
-                self._tap_turns[(channel, message_ts)] += 1
+        if not isinstance(message_ts, str) or not message_ts:
+            return ""
+        # Appended in replay order, and always as a pair, so the two queues
+        # stay the same length.
+        self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
+        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(
+            route.get("reply_suppressed") is True
+        )
+        if route.get("via") == "button":
+            self._tap_turns[(channel, message_ts)] += 1
+        return _message_ref(channel, message_ts)
 
     def _forget_session(self, session_id: int) -> None:
         """Drop every per-session dict entry for one thread. All of this state
@@ -2302,6 +2345,18 @@ class SlackFrontend(Frontend):
                 "slack: approval denied (target=%s, bot_token=%s)",
                 target,
                 self._is_bot_token,
+            )
+            return False
+        if chat_id is not None and self._in_flight_reply_suppressed.get(chat_id):
+            # A silenced sender's turn posts nothing into its room, and the card
+            # is a post naming what the agent asked for. Denied rather than
+            # sent to the owner's DM: a deny grants nothing and posts nothing,
+            # where a DM would let a message nobody answers put prompts in front
+            # of the owner without the thread that explains them (ticket a4e0).
+            logger.warning(
+                "slack: approval denied for a silenced sender's turn in session %s: %s",
+                chat_id,
+                request.key,
             )
             return False
         channel, thread_ts = target
@@ -2573,7 +2628,9 @@ class SlackFrontend(Frontend):
         # suppressed flag per dispatched turn, so notify_start pairs this
         # turn's reactions with its own message instead of the next one's.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
-        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
+        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(
+            self._is_silenced(sender_id)
+        )
         self._tap_turns[(channel, ts)] += 1
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
@@ -2640,6 +2697,7 @@ class SlackFrontend(Frontend):
             chat_id,
             f"{sender_marker(sender_id, display)} {label}",
             source_event=source_event,
+            message=_message_ref(channel, ts),
         )
         if not recorded:
             await self._respond_ephemeral(
@@ -3627,9 +3685,15 @@ class SlackFrontend(Frontend):
                 bot_id,
                 is_trusted_bot,
             )
+            # A silenced sender's `$compact` still compacts, but its summary is a
+            # reply like any other and is withheld the same way.
             self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
-            self._pending_reply_suppressed.setdefault(session_id, deque()).append(False)
-            await self._orchestrator.on_compact(session_id)
+            self._pending_reply_suppressed.setdefault(session_id, deque()).append(
+                self._is_silenced(sender_id, bot_id)
+            )
+            await self._orchestrator.on_compact(
+                session_id, message=_message_ref(channel, ts)
+            )
             return
 
         # $model pins this conversation to another model or effort. A prefix match
@@ -3847,9 +3911,7 @@ class SlackFrontend(Frontend):
         self._record_watermark(channel, ts, channel_type, thread_ts)
 
         self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
-        silent = bool(bot_id and bot_id in self._silent_sender_ids) or (
-            sender_id in self._silent_sender_ids
-        )
+        silent = self._is_silenced(sender_id, bot_id)
         self._pending_reply_suppressed.setdefault(session_id, deque()).append(silent)
         preview = text[:80] if text else "(forward only)"
         fwd_marker = f" (+{len(forwards)} fwd)" if forwards else ""
@@ -3865,7 +3927,12 @@ class SlackFrontend(Frontend):
             # Charged only on the path that reaches the agent, so a message the
             # frontend drops never spends the thread's budget.
             self._charge_turn(session_id)
-            await self._on_message(session_id, final_text, source_event=source_event)
+            await self._on_message(
+                session_id,
+                final_text,
+                source_event=source_event,
+                message=_message_ref(channel, ts),
+            )
 
     async def _catchup(self) -> None:
         """Retry failed events, then fetch what active conversations missed.
@@ -4827,6 +4894,24 @@ class SlackFrontend(Frontend):
         await self._unreact(channel, message_ts, QUEUED_EMOJI)
         await self._unreact(channel, message_ts, INTERRUPTED_EMOJI)
 
+    async def notify_nudge(
+        self, chat_id: int, text: str, *, route: dict | None = None
+    ) -> None:
+        """Offer a turn back, unless it came from a silenced sender.
+
+        The offer quotes the turn's text into its room, outside any turn, so
+        `send` has no in-flight mark to withhold it by. The journaled route
+        carries the mark `route_for` wrote, and a silenced turn is dropped with
+        a log line instead (ticket a4e0). A route from before the mark existed
+        carries none and is offered back, as that build did."""
+        if isinstance(route, dict) and route.get("reply_suppressed") is True:
+            logger.info(
+                "slack: offer-back omitted for silenced sender in session %s",
+                chat_id,
+            )
+            return
+        await super().notify_nudge(chat_id, text, route=route)
+
     async def notify_interrupted(
         self, chat_id: int, *, running: bool, queued: int
     ) -> None:
@@ -4857,43 +4942,76 @@ class SlackFrontend(Frontend):
             await self._unreact(channel, ts, RUNNING_EMOJI)
             await self._react(channel, ts, INTERRUPTED_EMOJI)
 
-    async def notify_start(self, chat_id: int) -> None:
+    async def notify_start(self, chat_id: int, *, message: str | None = None) -> None:
         """Start the live status, then (for message-driven turns) flip the
-        hourglass reaction to eyes.
+        hourglass reaction to eyes and take that message's silenced mark.
 
         The status runs for every path: slash commands and picker runs have no
         pending reaction message but still get a status via their session's
         thread, so it must not sit behind the pending-msg guard.
+
+        `message` says which pending message this turn answers, by the
+        reference it was dispatched with. "" means none, and the turn takes
+        nothing: before this, every turn took the head of the queue, so a turn
+        that answered no message (the compaction queued ahead of one, a slash
+        command queued before one) took that message's reaction and its
+        silenced mark, and the silenced sender's own reply then went out
+        (ticket a4e0). None is a caller that did not say, and keeps the old
+        head-of-queue pairing; the orchestrator always says.
         """
         self._status_started[chat_id] = time.monotonic()
         # Shuffle the verb order once here; ticks walk it by elapsed time.
         seq = [v.lower() for v in random.sample(SPINNER_VERBS, len(SPINNER_VERBS))]
         self._status_verbs[chat_id] = seq
         await self._set_status(chat_id, f"is {seq[0]}…")
+        if message == "":
+            logger.debug("notify_start: chat_id=%s turn answers no message", chat_id)
+            return
         pending = self._pending_msg.get(chat_id)
-        if not pending:
-            # Warning, not debug: a slash command and the skill picker reach here
-            # with nothing to react to by design, but so does a typed message
-            # whose entry another turn already took. The two are indistinguishable
-            # from here, and only the second one costs somebody their :eyes:. At
-            # debug it left no trace at all, which is what made a dropped
-            # reaction impossible to tell from a Slack API failure.
+        index = self._pending_index(pending, message)
+        if pending is None or index is None:
+            # Warning, not debug: a turn that names a message should find it,
+            # and only a lost entry costs somebody their :eyes:. At debug it
+            # left no trace at all, which is what made a dropped reaction
+            # impossible to tell from a Slack API failure.
             logger.warning(
                 "notify_start: no pending reaction msg for chat_id=%s", chat_id
             )
             return
-        channel, ts = pending.popleft()
+        channel, ts = pending[index]
+        del pending[index]
         suppressed_queue = self._pending_reply_suppressed.get(chat_id)
-        suppress_reply = suppressed_queue.popleft() if suppressed_queue else False
+        suppress_reply = False
+        if suppressed_queue is not None and index < len(suppressed_queue):
+            suppress_reply = suppressed_queue[index]
+            del suppressed_queue[index]
         if suppressed_queue is not None and not suppressed_queue:
             self._pending_reply_suppressed.pop(chat_id, None)
+        # Before any await, so nothing this turn sends can run unmarked.
+        self._in_flight[chat_id] = (channel, ts)
+        self._in_flight_reply_suppressed[chat_id] = suppress_reply
         # Both waiting marks, because a turn reaching here may have been queued
         # behind other work, interrupted by a restart, or both in either order.
         await self._unreact(channel, ts, QUEUED_EMOJI)
         await self._unreact(channel, ts, INTERRUPTED_EMOJI)
         await self._react(channel, ts, RUNNING_EMOJI)
-        self._in_flight[chat_id] = (channel, ts)
-        self._in_flight_reply_suppressed[chat_id] = suppress_reply
+
+    @staticmethod
+    def _pending_index(
+        pending: deque[tuple[str, str]] | None, message: str | None
+    ) -> int | None:
+        """Where the message a turn answers sits in the pending queue.
+
+        None for `message` is the head, the old pairing for a caller that does
+        not say. A reference that is not queued is None, never the head."""
+        if not pending:
+            return None
+        if message is None:
+            return 0
+        for index, (channel, ts) in enumerate(pending):
+            if _message_ref(channel, ts) == message:
+                return index
+        return None
 
     async def notify_complete(self, chat_id: int) -> None:
         """Remove :eyes: from the in-flight message and clear the status."""

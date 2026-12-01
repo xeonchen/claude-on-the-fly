@@ -368,13 +368,21 @@ class Turn:
     # nothing journaled (a compaction, which is daemon maintenance rather than
     # somebody's message, and which the auto-compact gate re-queues by itself).
     journal_id: str = ""
-    # A compaction the idle loop queued, not one somebody asked for. It runs
+    # A compaction nobody asked for: the idle loop's, or the one `on_message`
+    # queues ahead of a message once the context is over the threshold. It runs
     # through the same queue, so a message arriving meanwhile waits behind it,
-    # but it says nothing: the chat went quiet, and a reply out of nowhere
-    # would read as the agent talking to itself.
+    # but it says nothing and calls neither `notify_start` nor
+    # `notify_complete`: a reply out of nowhere would read as the agent talking
+    # to itself, and a start would take the frontend's bookkeeping for a
+    # message this turn does not answer.
     background: bool = False
     source_event: SourceEvent | None = None
     replayed: bool = False
+    # The frontend's opaque reference to the message this turn answers, or ""
+    # for one that answers none. Handed back in `notify_start` so the frontend
+    # pairs the turn with that message's reaction and silenced mark, never
+    # with whichever message is next in its queue (ticket a4e0).
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -1080,7 +1088,12 @@ class Orchestrator:
         return True
 
     async def on_message(
-        self, chat_id: int, text: str, *, source_event: SourceEvent | None = None
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        source_event: SourceEvent | None = None,
+        message: str = "",
     ) -> None:
         logger.debug("on_message: chat_id=%s text=%s", chat_id, logs.redact(text))
         if self._due_for_compaction(chat_id):
@@ -1090,13 +1103,26 @@ class Orchestrator:
             # actually comes back costs them this turn's latency and saves every
             # turn after it. `idle_compact_loop` is the exception, and only inside
             # the cache lifetime, where the same pass reads the context cached.
+            #
+            # In the background, as the idle loop queues one: nobody asked for
+            # this compaction, so it posts nothing and takes no message's place
+            # in the frontend's bookkeeping. A visible one ran `notify_start`
+            # ahead of the message that triggered it and took that message's
+            # reaction and its silenced mark, so a silenced sender's own reply
+            # went out (ticket a4e0, 2026-11-05). Its outcome goes to the log
+            # and the event log; the message's hourglass covers the wait.
             logger.info("on_message: chat_id=%s auto-compacting first", chat_id)
-            await self.on_compact(chat_id)
-        await self._enqueue(chat_id, Turn(text, source_event=source_event))
+            await self._enqueue(chat_id, Turn("", compact=True, background=True))
+        await self._enqueue(
+            chat_id, Turn(text, source_event=source_event, message=message)
+        )
 
-    async def on_compact(self, chat_id: int) -> None:
-        """Queue a compaction for this chat. Runs in FIFO order like any turn."""
-        await self._enqueue(chat_id, Turn("", compact=True))
+    async def on_compact(self, chat_id: int, *, message: str = "") -> None:
+        """Queue a compaction for this chat. Runs in FIFO order like any turn.
+
+        `message` is the frontend's reference to the message that asked for it
+        (a typed `$compact`), or "" when none did."""
+        await self._enqueue(chat_id, Turn("", compact=True, message=message))
 
     def current_profile(
         self, chat_id: int, *, persist: bool = False
@@ -1398,7 +1424,9 @@ class Orchestrator:
         # waits on Slack, so the start sits inside the `try` as well.
         try:
             if not turn.background:
-                await self._frontend.notify_start(chat_id)
+                # Always says which message, "" included: a turn that answers
+                # none must not be paired with the next message in line.
+                await self._frontend.notify_start(chat_id, message=turn.message)
             await self._process_with_account(chat_id, turn)
         finally:
             if not turn.background:
@@ -1862,7 +1890,9 @@ class Orchestrator:
         profile: agent.AgentProfile,
         response: Response,
     ) -> None:
-        """Record an idle compaction where the operator looks, not in the chat."""
+        """Record a background compaction where the operator looks, not in the
+        chat. The log line says `idle-compact` for the pre-message one too; the
+        `auto-compacting first` line before it tells the two apart."""
         outcome = response.compaction
         if outcome is None:
             result = "unsupported"
@@ -2146,7 +2176,7 @@ class Orchestrator:
             await self._replay_chat(chat_id, entries)
         return len(replay), len(nudge)
 
-    def _restore_chat(self, entry: PendingTurn) -> None:
+    def _restore_chat(self, entry: PendingTurn) -> str:
         """Put back what a replay or a nudge needs before it can be delivered.
 
         The route first: the frontend's session tables are empty after a restart,
@@ -2157,10 +2187,14 @@ class Orchestrator:
         Called once per entry rather than once per chat, because a route carries
         the *message* that asked as well as the thread it lives in, and each turn
         has its own.
+
+        Returns the frontend's reference to that message, "" when there is
+        none, for the replayed turn to carry to `notify_start`.
         """
-        self._frontend.restore_route(entry.chat_id, entry.route)
+        message = self._frontend.restore_route(entry.chat_id, entry.route)
         if entry.session:
             self._session_counters[entry.chat_id] = entry.session
+        return message if isinstance(message, str) else ""
 
     async def _offer_back(self, entry: PendingTurn) -> None:
         """Hand one turn back, for the rare case a replay is the wrong answer."""
@@ -2170,7 +2204,11 @@ class Orchestrator:
             route = dict(entry.route)
             route.pop("message_ts", None)
             self._restore_chat(replace(entry, route=route))
-            await self._frontend.notify_nudge(entry.chat_id, entry.text)
+            # The whole route goes with the offer, so the frontend can withhold
+            # it for a turn whose reply it would have withheld (ticket a4e0).
+            await self._frontend.notify_nudge(
+                entry.chat_id, entry.text, route=dict(entry.route)
+            )
         except Exception:
             logger.exception(
                 "resume: could not offer chat_id=%s its interrupted turn",
@@ -2192,7 +2230,7 @@ class Orchestrator:
                 "resume: could not tell chat_id=%s it was resumed", chat_id
             )
         for entry in entries:
-            self._restore_chat(entry)
+            message = self._restore_chat(entry)
             await self._enqueue(
                 chat_id,
                 Turn(
@@ -2201,6 +2239,7 @@ class Orchestrator:
                     journal_id=entry.turn_id,
                     source_event=entry.source_event,
                     replayed=True,
+                    message=message,
                 ),
                 replays=entry.replays,
             )
