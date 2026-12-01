@@ -52,7 +52,7 @@ from claude_on_the_fly.agent import (
     workspace_path,
     write_attachment,
 )
-from claude_on_the_fly.approvals import ApprovalRequest
+from claude_on_the_fly.approvals import ApprovalRequest, AutoDenied
 from claude_on_the_fly.event_dedupe import ProcessedEvents
 from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
@@ -2382,7 +2382,7 @@ class SlackFrontend(Frontend):
 
     async def ask_approval(
         self, request: ApprovalRequest, chat_id: int | None = None
-    ) -> bool:
+    ) -> bool | AutoDenied:
         """Post Block Kit approve/deny buttons and wait for a click.
 
         Requires a bot token: interaction payloads only reach a bot-token
@@ -2408,7 +2408,7 @@ class SlackFrontend(Frontend):
                 chat_id,
                 request.key,
             )
-            return False
+            return AutoDenied("silenced sender")
         channel, thread_ts = target
         nonce = uuid4().hex[:12]
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()

@@ -125,11 +125,28 @@ def _covers(req: ApprovalRequest) -> str:
     return f", covers {req.scope}" if req.scope else ""
 
 
+@dataclass(frozen=True)
+class AutoDenied:
+    """A no that no operator gave: the gate refused without asking anyone.
+
+    Falsy, so every caller that tests a gate's answer reads it as a deny. The
+    broker treats it as one (the cooldown included) and logs `reason` instead
+    of saying the operator declined, which they never saw (ticket a4e0).
+    """
+
+    reason: str
+
+    def __bool__(self) -> bool:
+        return False
+
+
 class ApprovalGate(Protocol):
     """Asks a human whether to grant a request. Must fail closed."""
 
-    async def request(self, req: ApprovalRequest) -> bool:
-        """Return True to grant. Any error, timeout, or absent operator is False."""
+    async def request(self, req: ApprovalRequest) -> bool | AutoDenied:
+        """Return True to grant. Any error, timeout, or absent operator is False.
+
+        `AutoDenied` is a deny the gate made without asking anyone."""
         ...
 
 
@@ -260,6 +277,9 @@ class ApprovalBroker:
         self._in_flight: dict[str, asyncio.Future[bool]] = {}
         # key -> when the operator's "no" stops suppressing the question.
         self._denied_until: dict[str, float] = {}
+        # key -> why the gate said no without asking, for an `AutoDenied` deny.
+        # Absent for an operator's own no.
+        self._denied_reason: dict[str, str] = {}
 
     @property
     def store(self) -> GrantStore:
@@ -367,6 +387,18 @@ class ApprovalBroker:
             self._denied_until[req.key] = (
                 self._clock() + self._policy.deny_cooldown_seconds
             )
+            if isinstance(granted, AutoDenied):
+                self._denied_reason[req.key] = granted.reason
+                logger.info(
+                    "%s: auto-denied: %s, %s (not asking again for %.0fs)%s",
+                    self._tag,
+                    granted.reason,
+                    req.key,
+                    self._policy.deny_cooldown_seconds,
+                    _covers(req),
+                )
+                return False
+            self._denied_reason.pop(req.key, None)
             logger.info(
                 "%s: operator denied %s (not asking again for %.0fs)%s",
                 self._tag,
@@ -397,11 +429,14 @@ class ApprovalBroker:
             return False
         if self._clock() >= until:
             del self._denied_until[key]
+            self._denied_reason.pop(key, None)
             return False
+        reason = self._denied_reason.get(key)
         logger.info(
-            "%s: deny %s (operator already declined, %.0fs of cooldown left)",
+            "%s: deny %s (%s, %.0fs of cooldown left)",
             self._tag,
             key,
+            f"auto-denied: {reason}" if reason else "operator already declined",
             until - self._clock(),
         )
         return True
@@ -459,5 +494,5 @@ class _FrontendGate:
     asker: Callable[..., Awaitable[bool]]
     chat_id: int | None = None
 
-    async def request(self, req: ApprovalRequest) -> bool:
+    async def request(self, req: ApprovalRequest) -> bool | AutoDenied:
         return await self.asker(req, self.chat_id)
