@@ -169,6 +169,39 @@ async def test_an_ordinary_message_that_triggers_auto_compaction_gets_only_its_r
     assert "Here is the answer." in posts[0]
 
 
+async def test_a_background_compaction_whose_account_setup_fails_posts_nothing():
+    """Critic r1 finding 1: the account-selection error reply had no
+    background guard, and a background turn sets no mark to withhold it."""
+    from claude_on_the_fly import accounts
+
+    fe, orch = _wired()
+    orch._auto_compact_pct = 60
+    orch._context[SESSION] = (650_000, 1_000_000)
+    run = AsyncMock(return_value=Response(body="Relayed it to the owner."))
+    compact = AsyncMock(return_value=Compaction(ok=True))
+    real_prepare = accounts.prepare
+    calls = []
+
+    def prepare(workspace):
+        calls.append(workspace)
+        if len(calls) == 1:
+            raise OSError("workspace not writable")
+        return real_prepare(workspace)
+
+    with (
+        patch.object(agent, "run", run),
+        patch.object(agent, "compact", compact),
+        patch.object(accounts, "prepare", side_effect=prepare),
+    ):
+        await fe._ingest_event(_event(SILENT, "1790000000.000200"))
+        await _settle(orch)
+
+    assert len(calls) == 2
+    compact.assert_not_awaited()
+    run.assert_awaited_once()
+    assert _posts(fe) == []
+
+
 # ---------------------------------------------------------------------------
 # Criterion 7: a turn takes the mark of the message it answers, or none
 # ---------------------------------------------------------------------------

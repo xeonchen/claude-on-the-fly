@@ -1956,36 +1956,13 @@ class Orchestrator:
         except (accounts.AccountError, OSError) as exc:
             logger.error("account selection failed: %s", exc)
             self._journal.forget(turn.journal_id)
-            await self._frontend.send(
-                chat_id, Response(body=_public_error("Account selection failed", exc))
-            )
-            return
-        # Outside the try: TimeoutError is an OSError, and a turn that fails
-        # after selection belongs to _drain, which parks it for recovery. Caught
-        # here, it would read as a selection failure and lose its journal entry.
-        with accounts.use(account, mode=profile.mode):
-            await self._process_turn(chat_id, turn, profile)
-
-    async def _intake_dispatched(self, chat_id: int, turn: Turn) -> bool:
-        """Offer a queued turn to the intake hooks; True when one took it.
-
-        "pending" keeps the journal entry for the hook's own recovery; "done"
-        forgets it. Either way no agent runs here. The route is the journaled
-        one, or None when the entry is gone, which a hook may refuse.
-        """
-        if self._intake.empty or turn.compact:
-            return False
-        route = next(
-            (e.route for e in self._journal.pending() if e.turn_id == turn.journal_id),
-            None,
-        )
-        taken = await self._intake.dispatch(chat_id, turn, route)
-        if taken is None:
-            return False
-        self._journal.mark_dispatched(turn.journal_id)
-        if taken == "done":
-            self._journal.forget(turn.journal_id)
-        return True
+            # Not from a background turn, like the other error replies: it
+            # started no `notify_start`, so no mark withholds the post, and a
+            # compaction nobody asked for has nobody to tell (ticket a4e0).
+            if not turn.background:
+                await self._frontend.send(
+                    chat_id, Response(body=f"Account selection failed: {exc}")
+                )
 
     async def _process_turn(
         self, chat_id: int, turn: Turn, profile: agent.AgentProfile
