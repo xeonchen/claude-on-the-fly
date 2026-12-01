@@ -46,6 +46,7 @@ class StubFrontend(Frontend):
         self.typing_sent: list[int] = []
         self.queued_notifications: list[tuple[int, int]] = []
         self.start_notifications: list[int] = []
+        self.start_messages: list[str | None] = []
         self.complete_notifications: list[int] = []
         self.progress: list[tuple[int, str]] = []
         self.progress_ended: list[tuple[int, bool]] = []
@@ -63,8 +64,9 @@ class StubFrontend(Frontend):
     async def notify_queued(self, chat_id: int, position: int) -> None:
         self.queued_notifications.append((chat_id, position))
 
-    async def notify_start(self, chat_id: int) -> None:
+    async def notify_start(self, chat_id: int, *, message: str | None = None) -> None:
         self.start_notifications.append(chat_id)
+        self.start_messages.append(message)
 
     async def notify_complete(self, chat_id: int) -> None:
         self.complete_notifications.append(chat_id)
@@ -2039,7 +2041,9 @@ class TestAbort:
         """A stop may land while notify_start is awaiting Slack I/O."""
         started = asyncio.Event()
 
-        async def slow_notify_start(chat_id: int) -> None:
+        async def slow_notify_start(
+            chat_id: int, *, message: str | None = None
+        ) -> None:
             frontend.start_notifications.append(chat_id)
             started.set()
             await asyncio.Event().wait()
@@ -2158,6 +2162,43 @@ class TestOnMessageAutoCompacts:
             (True, ""),
             (False, "and another thing"),
         ]
+
+    async def test_the_compaction_is_background_and_answers_no_message(
+        self, orch: Orchestrator
+    ) -> None:
+        """Ticket a4e0: a visible compaction took the start the message's own
+        turn was owed, and with it a silenced sender's mark."""
+        orch._auto_compact_pct = 60
+        orch._context[1] = (650_000, 1_000_000)
+        seen: list[Turn] = []
+
+        async def capture(chat_id: int, turn: Turn) -> None:
+            seen.append(turn)
+
+        with patch.object(orch, "_process", side_effect=capture):
+            await orch.on_message(1, "and another thing", message="m-1")
+            await orch._running[1]
+
+        assert [(t.compact, t.background, t.message) for t in seen] == [
+            (True, True, ""),
+            (False, False, "m-1"),
+        ]
+
+    async def test_each_turn_tells_the_frontend_which_message_it_answers(
+        self, orch: Orchestrator, frontend: StubFrontend, tmp_path: Path
+    ) -> None:
+        with (
+            patch("claude_on_the_fly.orchestrator.DATA_DIR", tmp_path),
+            patch("claude_on_the_fly.orchestrator.agent") as mock_agent,
+        ):
+            mock_agent.run = AsyncMock(return_value=Response(body="ok"))
+            mock_agent.compact = AsyncMock(return_value=Compaction(ok=True))
+            mock_agent.ATTACHMENT_PLATFORMS = ()
+            await orch._process(1, Turn("hi", message="m-1"))
+            await orch._process(1, Turn("/skill"))
+            await orch._process(1, Turn("", compact=True, message="m-2"))
+
+        assert frontend.start_messages == ["m-1", "", "m-2"]
 
     async def test_no_compaction_when_under_threshold(self, orch: Orchestrator) -> None:
         orch._auto_compact_pct = 60
@@ -5024,7 +5065,9 @@ class RoutingFrontend(StubFrontend):
     async def notify_resumed(self, chat_id: int, count: int) -> None:
         self.resumed.append((chat_id, count))
 
-    async def notify_nudge(self, chat_id: int, text: str) -> None:
+    async def notify_nudge(
+        self, chat_id: int, text: str, *, route: dict | None = None
+    ) -> None:
         self.nudged.append((chat_id, text))
 
 

@@ -29,6 +29,7 @@ from claude_on_the_fly.slack import (
     RATE_LIMIT_RETRIES,
     TIMEOUT_RETRIES,
     SlackFrontend,
+    _message_ref,
     _render_job_list,
     _reply_messages,
     _session_key,
@@ -3996,7 +3997,9 @@ class TestCompactPrefix:
             "user": "U_ALLOWED",
         }
         await frontend._ingest_event(event)
-        orch.on_compact.assert_awaited_once_with(_session_key("D1", "9.0"))
+        orch.on_compact.assert_awaited_once_with(
+            _session_key("D1", "9.0"), message=_message_ref("D1", "9.0")
+        )
         frontend._on_message.assert_not_awaited()
 
     async def test_targets_the_threads_own_session(self, frontend):
@@ -4012,7 +4015,9 @@ class TestCompactPrefix:
             "user": "U_ALLOWED",
         }
         await frontend._ingest_event(event)
-        orch.on_compact.assert_awaited_once_with(_session_key("D1", "5.0"))
+        orch.on_compact.assert_awaited_once_with(
+            _session_key("D1", "5.0"), message=_message_ref("D1", "9.9")
+        )
 
     async def test_records_catchup_bookkeeping(self, frontend):
         """The branch returns before the normal path does this, so a reconnect
@@ -5691,6 +5696,23 @@ class TestSuggestionActions:
         chat_id = frontend._session_id_for(self._tap())
         assert frontend._pending_msg[chat_id] == deque([("C1", "99.1")])
         assert frontend._pending_reply_suppressed[chat_id] == deque([False])
+
+    async def test_a_silenced_presser_gets_the_mark_and_the_turn_names_its_message(
+        self, frontend
+    ):
+        """Ticket a4e0: the tap's mark was hard-coded False, so a silenced
+        sender's press was answered in the room."""
+        frontend._pinned_silent_sender_ids = {"U_ALLOWED"}
+        frontend._sessions[_session_key("C1", "t1")] = ("C1", "t1")
+        frontend._app.client.chat_update = AsyncMock()
+
+        await frontend._on_suggestion_action(self._tap())
+
+        chat_id = frontend._session_id_for(self._tap())
+        assert frontend._pending_reply_suppressed[chat_id] == deque([True])
+        assert frontend._on_message.await_args.kwargs["message"] == _message_ref(
+            "C1", "99.1"
+        )
 
     async def test_spent_menus_cap_evicts_the_oldest(self, frontend):
         frontend._sessions[_session_key("C1", "t1")] = ("C1", "t1")

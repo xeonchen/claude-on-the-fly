@@ -223,7 +223,11 @@ async def test_recovery_notice_does_not_register_another_queued_turn(tmp_path):
     assert restored.chat_id == item.chat_id
     assert restored.route == {"channel": "D1", "thread_ts": "100.0"}
     assert item.route["message_ts"] == "101.0"
-    orch._frontend.notify_nudge.assert_awaited_once_with(item.chat_id, item.text)
+    # The offer itself carries the whole journaled route, so the frontend can
+    # withhold it for a silenced turn; only the restore drops `message_ts`.
+    orch._frontend.notify_nudge.assert_awaited_once_with(
+        item.chat_id, item.text, route=item.route
+    )
 
 
 async def test_missing_slack_source_fields_do_not_consume_any_markers():
