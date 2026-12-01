@@ -1447,9 +1447,13 @@ class Orchestrator:
         except (accounts.AccountError, OSError) as exc:
             logger.error("account selection failed: %s", exc)
             self._journal.forget(turn.journal_id)
-            await self._frontend.send(
-                chat_id, Response(body=f"Account selection failed: {exc}")
-            )
+            # Not from a background turn, like the other error replies: it
+            # started no `notify_start`, so no mark withholds the post, and a
+            # compaction nobody asked for has nobody to tell (ticket a4e0).
+            if not turn.background:
+                await self._frontend.send(
+                    chat_id, Response(body=f"Account selection failed: {exc}")
+                )
 
     async def _process_turn(
         self, chat_id: int, turn: Turn, profile: agent.AgentProfile
