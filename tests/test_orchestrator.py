@@ -5056,7 +5056,7 @@ class RoutingFrontend(StubFrontend):
         self.resumed: list[tuple[int, int]] = []
         self.nudged: list[tuple[int, str]] = []
 
-    def route_for(self, chat_id: int) -> dict:
+    def route_for(self, chat_id: int, *, message: str | None = None) -> dict:
         return self.routes.get(chat_id, {})
 
     def restore_route(self, chat_id: int, route: dict) -> None:

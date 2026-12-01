@@ -1265,7 +1265,7 @@ class Orchestrator:
         entry = PendingTurn(
             chat_id=chat_id,
             text=turn.text,
-            route=self._frontend.route_for(chat_id),
+            route=self._frontend.route_for(chat_id, message=turn.message),
             session=_session_tag(self._session_counters.get(chat_id)),
             compact=turn.compact,
             turn_id=new_turn_id(),

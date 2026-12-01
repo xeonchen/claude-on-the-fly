@@ -125,7 +125,7 @@ class Frontend(ABC):
             chat_id, Response(body=interrupted_notice(running=running, queued=queued))
         )
 
-    def route_for(self, chat_id: int) -> dict:
+    def route_for(self, chat_id: int, *, message: str | None = None) -> dict:
         """Routing context to journal with a pending turn, for after a restart.
 
         A chat id is not always enough to reach the conversation again. Slack's
@@ -136,6 +136,10 @@ class Frontend(ABC):
         Whatever is returned must be JSON-serializable and must not contain a
         credential: it lands in a file on disk. Nothing but the frontend that
         produced it ever reads it.
+
+        `message` is the turn's own message reference (`Turn.message`; "" for
+        none), so a frontend that queues messages journals this turn's and not
+        whichever arrived last. None is a caller that does not say.
         """
         return {}
 
