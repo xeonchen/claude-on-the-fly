@@ -104,7 +104,7 @@ class TelegramFrontend(Frontend):
             raise TypeError(f"Expected Orchestrator, got {type(orchestrator)}")
         self._orchestrator = orchestrator
 
-    def route_for(self, chat_id: int) -> dict:
+    def route_for(self, chat_id: int, *, message: str | None = None) -> dict:
         """What a pending turn needs journaled beyond its chat id.
 
         A Telegram chat id is the address, so nothing is needed to reach the

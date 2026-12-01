@@ -2056,7 +2056,7 @@ class SlackFrontend(Frontend):
         self._sessions.move_to_end(session_id)
         self._evict_stale_sessions()
 
-    def route_for(self, chat_id: int) -> dict:
+    def route_for(self, chat_id: int, *, message: str | None = None) -> dict:
         """What a pending turn has to be journaled with to be picked back up.
 
         Two things, and they are different. The thread (`channel`, `thread_ts`) is
@@ -2067,6 +2067,15 @@ class SlackFrontend(Frontend):
 
         Empty when the session is unknown, which makes the turn unroutable and is
         why `restore_route` treats it as such.
+
+        `message` is the reference the turn was dispatched with, and names the
+        message by that reference, the way `notify_start` finds it: "" journals
+        no message, and one that is not pending is journaled as silenced, with
+        a warning, so neither a replay nor an offer-back can post for it. The
+        newest pending entry is NOT this turn's whenever another message was
+        ingested while this one's enqueue awaited (ticket a4e0, Critic r1
+        finding 2). None, a caller that does not say, keeps that newest-entry
+        reading; the orchestrator always says.
         """
         entry = self._sessions.get(chat_id)
         if entry is None:
@@ -2074,25 +2083,47 @@ class SlackFrontend(Frontend):
         channel, thread_ts = entry
         route: dict = {"channel": channel, "thread_ts": thread_ts}
         pending = self._pending_msg.get(chat_id)
-        if pending:
-            # The newest entry is this turn's: the frontend appends it before
-            # dispatching, so `route_for` runs after that append.
-            route["message_ts"] = pending[-1][1]
-            if pending[-1] in self._tap_turns:
-                route["via"] = "button"
-            # Its silenced mark goes with it, or a restart answers a silenced
-            # sender's queued message (ticket a4e0). The two queues are kept the
-            # same length, so the newest mark is the newest message's.
-            suppressed = self._pending_reply_suppressed.get(chat_id) or deque()
-            if len(suppressed) != len(pending):
+        suppressed = self._pending_reply_suppressed.get(chat_id) or deque()
+        if message is None:
+            if pending:
+                route["message_ts"] = pending[-1][1]
+                if pending[-1] in self._tap_turns:
+                    route["via"] = "button"
+                # Its silenced mark goes with it, or a restart answers a
+                # silenced sender's queued message (ticket a4e0).
+                if len(suppressed) != len(pending):
+                    logger.warning(
+                        "route_for: chat_id=%s has %d pending messages and %d marks",
+                        chat_id,
+                        len(pending),
+                        len(suppressed),
+                    )
+                elif suppressed[-1]:
+                    route["reply_suppressed"] = True
+        elif message:
+            index = self._pending_index(pending, message)
+            if pending is None or index is None:
                 logger.warning(
-                    "route_for: chat_id=%s has %d pending messages and %d marks",
+                    "route_for: chat_id=%s message %s is not pending; "
+                    "journaled as silenced",
                     chat_id,
-                    len(pending),
-                    len(suppressed),
+                    message,
                 )
-            elif suppressed[-1]:
                 route["reply_suppressed"] = True
+            else:
+                route["message_ts"] = pending[index][1]
+                if pending[index] in self._tap_turns:
+                    route["via"] = "button"
+                if index >= len(suppressed):
+                    logger.warning(
+                        "route_for: chat_id=%s message %s has no mark; "
+                        "journaled as silenced",
+                        chat_id,
+                        message,
+                    )
+                    route["reply_suppressed"] = True
+                elif suppressed[index]:
+                    route["reply_suppressed"] = True
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
             route["workspace"] = workspace
@@ -2177,7 +2208,12 @@ class SlackFrontend(Frontend):
         self._restore_metadata(chat_id, route.get("workspace"))
         message_ts = route.get("message_ts")
         if not isinstance(message_ts, str) or not message_ts:
-            return ""
+            if route.get("reply_suppressed") is not True:
+                return ""
+            # Journaled silenced with no message (`route_for` could not find
+            # it): an entry with no ts still carries the mark, so the replayed
+            # turn starts silenced. Nothing reacts to an empty ts.
+            message_ts = ""
         # Appended in replay order, and always as a pair, so the two queues
         # stay the same length.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
@@ -5030,6 +5066,9 @@ class SlackFrontend(Frontend):
     # --- Helpers ---
 
     async def _react(self, channel: str, timestamp: str, emoji: str) -> None:
+        if not timestamp:
+            # A restored silenced entry with no message (`restore_route`).
+            return
         try:
             await self._app.client.reactions_add(
                 channel=channel, timestamp=timestamp, name=emoji
@@ -5045,6 +5084,8 @@ class SlackFrontend(Frontend):
 
     async def _unreact(self, channel: str, timestamp: str, emoji: str) -> None:
         """Remove a reaction. Silently ignores 'no_reaction' (it wasn't there)."""
+        if not timestamp:
+            return
         try:
             await self._app.client.reactions_remove(
                 channel=channel, timestamp=timestamp, name=emoji
