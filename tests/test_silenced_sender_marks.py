@@ -522,3 +522,133 @@ async def test_an_ordinary_turn_is_still_offered_back():
 
     posts = _posts(after)
     assert len(posts) == 1 and "the private text" in posts[0]
+
+
+# ---------------------------------------------------------------------------
+# Critic r1 finding 3: no post and no ephemeral, from any path, and a
+# silenced sender's commands are not acted on. This line has no owner list,
+# no suggestion-deny refusal and no press ledger, so the tests for those
+# three paths on the 510e0ce line have nothing to cover here.
+# ---------------------------------------------------------------------------
+
+
+def _commanded(user: str) -> tuple[SlackFrontend, MagicMock]:
+    fe = _frontend()
+    orch = MagicMock()
+    orch.abort = AsyncMock(return_value=True)
+    orch.on_model = MagicMock(return_value="Pinned to opus.")
+    orch.on_compact = AsyncMock()
+    fe._orchestrator = orch  # a stub; set_orchestrator type-checks
+    fe._on_message = AsyncMock()
+    return fe, orch
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_stop_from_a_silenced_sender_aborts_nothing_and_says_nothing(user):
+    fe, orch = _commanded(user)
+
+    await fe._ingest_event(_event(user, "1790000000.000200", "$stop"))
+
+    if user == SILENT:
+        orch.abort.assert_not_awaited()
+        assert _posts(fe) == []
+    else:
+        orch.abort.assert_awaited_once_with(SESSION)
+        assert _posts(fe) == ["Stopped the current turn."]
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_model_from_a_silenced_sender_pins_nothing_and_says_nothing(user):
+    fe, orch = _commanded(user)
+
+    await fe._ingest_event(_event(user, "1790000000.000200", "$model opus"))
+
+    if user == SILENT:
+        orch.on_model.assert_not_called()
+        assert _posts(fe) == []
+    else:
+        orch.on_model.assert_called_once_with(SESSION, ["opus"])
+        assert _posts(fe) == ["Pinned to opus."]
+
+
+async def test_the_job_trigger_from_a_silenced_sender_queues_and_says_nothing():
+    fe, _ = _commanded(SILENT)
+    fe._job_command = "$job"
+    fe._job_queue = MagicMock()
+
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "$job do a thing"))
+
+    fe._job_queue.enqueue.assert_not_called()
+    fe._on_message.assert_not_awaited()
+    assert _posts(fe) == []
+
+
+async def test_a_silenced_sender_over_the_reply_limit_gets_no_notice():
+    fe, _ = _commanded(SILENT)
+    fe._reply_counts[SESSION] = 10_000
+
+    with patch.object(fe, "_schedule_reply_limit_warning") as schedule:
+        await fe._ingest_event(_event(SILENT, "1790000000.000200"))
+
+    schedule.assert_not_called()
+    fe._on_message.assert_not_awaited()
+    assert _posts(fe) == []
+
+
+async def test_an_ordinary_sender_over_the_reply_limit_is_still_told():
+    fe, _ = _commanded(SPEAKER)
+    fe._reply_counts[SESSION] = 10_000
+
+    with patch.object(fe, "_schedule_reply_limit_warning") as schedule:
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200"))
+
+    schedule.assert_called_once()
+
+
+async def test_a_silenced_continue_resets_nothing():
+    fe, _ = _commanded(SILENT)
+    fe._reply_counts[SESSION] = 10_000
+
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "$continue"))
+
+    assert fe._reply_counts[SESSION] == 10_000
+
+
+async def test_a_silenced_message_is_not_charged_to_the_thread_budget():
+    fe, _ = _commanded(SILENT)
+
+    await fe._ingest_event(_event(SILENT, "1790000000.000200"))
+    await fe._ingest_event(_event(SPEAKER, "1790000000.000300"))
+
+    assert fe._on_message.await_count == 2
+    assert fe._reply_counts.get(SESSION, 0) == 1
+
+
+def _tap(user: str, ts: str = "1790000000.000500") -> dict:
+    return {
+        "user": {"id": user, "name": "someone"},
+        "channel": {"id": ROOM},
+        "message": {"ts": ts, "thread_ts": THREAD},
+        "actions": [{"text": {"text": "Do the thing"}, "block_id": "b1"}],
+    }
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_silenced_tap_is_not_charged_to_the_thread_budget(user):
+    fe, _ = _commanded(user)
+
+    await fe._on_suggestion_action(_tap(user))
+
+    fe._on_message.assert_awaited_once()
+    assert fe._reply_counts.get(SESSION, 0) == (0 if user == SILENT else 1)
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_an_untagged_channel_message_from_a_silenced_sender_gets_no_hint(user):
+    fe, _ = _commanded(user)
+    event = dict(_event(user, "1790000000.000200"), channel_type="channel")
+
+    with patch.object(fe, "_hint_mention_required", AsyncMock()) as hint:
+        await fe._ingest_event(event)
+
+    assert hint.await_count == (0 if user == SILENT else 1)

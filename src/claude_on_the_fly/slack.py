@@ -2281,6 +2281,20 @@ class SlackFrontend(Frontend):
             sender_id and sender_id in silent
         )
 
+    @staticmethod
+    def _ignore_silenced_command(
+        channel: str, thread_ts: str | None, command: str, sender_id: str
+    ) -> None:
+        """The one trace a silenced sender's command leaves: it is not acted on,
+        and nothing is posted to say so (ticket a4e0)."""
+        logger.info(
+            "slack %s/%s: ignored %s from silenced sender %s",
+            channel,
+            thread_ts,
+            command,
+            sender_id,
+        )
+
     @property
     def _owner_sender_ids(self) -> set[str]:
         """The ids on the list that can be a Slack id at all.
@@ -3252,9 +3266,12 @@ class SlackFrontend(Frontend):
         # awaits.
         key = (channel, ts, block_id)
         if channel and ts:
-            key = (channel, ts)
-            if key in self._spent_menus:
-                logger.info("slack: suggestion on %s already spent, dropping", key)
+            if key in self._spent_menus or self._press_seen(key):
+                drop("duplicate")
+                if not silenced:
+                    await self._respond_ephemeral(
+                        response_url, PRESS_NOT_COUNTED["duplicate"]
+                    )
                 return
             self._spent_menus[key] = None
             if len(self._spent_menus) > SUGGESTION_SPENT_CAP:
@@ -3285,9 +3302,10 @@ class SlackFrontend(Frontend):
                 thread_ts or ts,
                 refusal,
             )
-            await self._post_notice(
-                channel, thread_ts or ts or None, suggestion_deny.REFUSAL_TEXT
-            )
+            if not silenced:
+                await self._post_notice(
+                    channel, thread_ts or ts or None, suggestion_deny.REFUSAL_TEXT
+                )
             return
         await self._retire_suggestion_menu(body, label)
         # A tap can arrive after a restart or a cap eviction emptied _sessions,
@@ -3320,9 +3338,7 @@ class SlackFrontend(Frontend):
         # suppressed flag per dispatched turn, so notify_start pairs this
         # turn's reactions with its own message instead of the next one's.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
-        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(
-            self._is_silenced(sender_id)
-        )
+        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(silenced)
         self._tap_turns[(channel, ts)] += 1
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
@@ -3372,7 +3388,10 @@ class SlackFrontend(Frontend):
         # pressed the button. A tap is a turn like any other, so it pays the
         # thread's budget the same way, and is charged at the same point: a tap
         # queued behind a running turn must be counted before the next gate check.
-        self._charge_turn(chat_id)
+        # A silenced presser's turn posts no reply and is not charged (ticket
+        # a4e0).
+        if not silenced:
+            self._charge_turn(chat_id)
         # Provenance rides in the turn's source-event block, not in the text: the
         # dispatched text stays exactly what a tap has always sent, and the block
         # says this turn was a tap on the menu at `ts`, not a message.
@@ -3461,6 +3480,11 @@ class SlackFrontend(Frontend):
             return
         if self._is_silent(sender_id):
             logger.info("slack: dropping continue click from silent %s", sender_id)
+            return
+        # As its typed `$continue`: a silenced sender's command resets nothing.
+        # It is never sent the card, so this is a forwarded or replayed payload.
+        if self._is_silenced(sender_id):
+            logger.info("slack: ignored continue click from silenced %s", sender_id)
             return
         routing = _parse_continue_value(actions[0].get("value", ""))
         if routing is None:
@@ -4735,6 +4759,12 @@ class SlackFrontend(Frontend):
         logger.debug(
             "session: id=%s channel=%s thread_ts=%s", session_id, channel, thread_ts
         )
+        # A silenced sender gets nothing posted back, by any path, and its
+        # commands are not acted on either: `$stop`, `$model` and the job
+        # trigger are logged and dropped, so it cannot abort, re-pin or queue
+        # work in a thread someone else is using (ticket a4e0, Critic r1
+        # finding 3).
+        silenced = self._is_silenced(sender_id, bot_id)
 
         # Control prefixes are a human privilege. A trusted bot's message
         # that starts with one is an ordinary turn -- gated, charged, and
@@ -4755,6 +4785,11 @@ class SlackFrontend(Frontend):
             # this stop and aborted whatever turn ran next.
             self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
+            if silenced:
+                self._ignore_silenced_command(
+                    channel, thread_ts, STOP_COMMAND, sender_id
+                )
+                return
             stopped = False
             if self._orchestrator is not None:
                 stopped = await self._orchestrator.abort(session_id)
@@ -4779,9 +4814,10 @@ class SlackFrontend(Frontend):
             self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             if self._orchestrator is None:
-                await self._post_notice(
-                    channel, thread_ts, "Not connected to a session yet."
-                )
+                if not silenced:
+                    await self._post_notice(
+                        channel, thread_ts, "Not connected to a session yet."
+                    )
                 return
             # Unlike $stop, a compaction needs to know *which workspace* this
             # thread's session lives in, and that name is only resolved here. The
@@ -4801,7 +4837,7 @@ class SlackFrontend(Frontend):
             # reply like any other and is withheld the same way.
             self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
             self._pending_reply_suppressed.setdefault(session_id, deque()).append(
-                self._is_silenced(sender_id, bot_id)
+                silenced
             )
             await self._orchestrator.on_compact(
                 session_id, message=_message_ref(channel, ts)
@@ -4824,6 +4860,11 @@ class SlackFrontend(Frontend):
             # so mirror it here or a reconnect re-ingests the command.
             self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
+            if silenced:
+                self._ignore_silenced_command(
+                    channel, thread_ts, MODEL_COMMAND, sender_id
+                )
+                return
             if self._orchestrator is None:
                 await self._post_notice(
                     channel, thread_ts, "Not connected to a session yet."
@@ -4863,6 +4904,15 @@ class SlackFrontend(Frontend):
             # type so the recovered messages gate identically to the live path.
             self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
+            # Before the owner check: a silenced owner queues nothing, and a
+            # silenced non-owner is not told it is not one. This branch charges
+            # no budget, so a silenced bot repeating the trigger would otherwise
+            # queue jobs, and get their replies, without limit.
+            if silenced:
+                self._ignore_silenced_command(
+                    channel, thread_ts, job_command, sender_id
+                )
+                return
             # Asked only when a list is set. With none this branch stays open to
             # everyone who got here, which `_is_owner` alone would not do: it
             # answers as `_is_allowed`, and that says no to a trusted bot, whose
@@ -4941,6 +4991,11 @@ class SlackFrontend(Frontend):
         # Reply soft-limit gate. CONTINUE_COMMAND resets the counter and any
         # trailing text is processed as the next turn; otherwise, once the
         # thread is over budget we post the warning and stop here (no agent run).
+        #
+        # A silenced sender's `$continue` is a command like the others above, and
+        # resets nothing; its message is gated like anyone's, but no notice is
+        # scheduled for it, and its turns are not charged (below), so it neither
+        # spends nor is told about a budget that counts replies it never gets.
         stripped = text.strip()
         if command == "continue":
             self._reply_counts[session_id] = 0
@@ -5799,9 +5854,11 @@ class SlackFrontend(Frontend):
         learns nothing. The lock reaction on the gated message is the only trace
         left in the thread.
 
-        A trusted bot has no user id, so it has no recipient for an ephemeral.
-        That case keeps the thread notice, and is the one path that still
-        notifies the thread.
+        Ingest passes `user or bot_id`, so a trusted bot arrives here with its
+        `B…` id and is sent an ephemeral addressed to that id (whether Slack
+        delivers one to a bot id is unverified). The thread notice below is
+        reached only by a caller that passes no id at all. A silenced sender
+        never reaches this: ingest schedules no notice for it (ticket a4e0).
         """
         who = f"<@{sender_id}> " if sender_id else ""
         note = (
