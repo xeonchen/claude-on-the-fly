@@ -635,14 +635,23 @@ async def test_a_silenced_continue_resets_nothing():
     assert fe._reply_counts[SESSION] == 10_000
 
 
-async def test_a_silenced_message_is_not_charged_to_the_thread_budget():
+async def test_a_silenced_sender_still_spends_the_budget_and_is_gated_unnotified():
+    """Coordinator's reversal of part of the F3 ruling: uncharged, a looping
+    silenced bot gets unbounded agent turns. Its turns count, the gate holds
+    the one past the limit, and that one gets no notice, only a log line."""
+    from claude_on_the_fly.slack import reply_soft_limit
+
     fe, _ = _commanded(SILENT)
+    limit = reply_soft_limit()
 
-    await fe._ingest_event(_event(SILENT, "1790000000.000200"))
-    await fe._ingest_event(_event(SPEAKER, "1790000000.000300"))
+    with patch.object(fe, "_schedule_reply_limit_warning") as schedule:
+        for n in range(limit + 1):
+            await fe._ingest_event(_event(SILENT, f"1790000000.{n + 200:06d}"))
 
-    assert fe._on_message.await_count == 2
-    assert fe._reply_counts.get(SESSION, 0) == 1
+    assert fe._reply_counts[SESSION] == limit
+    assert fe._on_message.await_count == limit
+    schedule.assert_not_called()
+    assert _posts(fe) == []
 
 
 def _tap(user: str, ts: str = "1790000000.000500") -> dict:
@@ -655,13 +664,13 @@ def _tap(user: str, ts: str = "1790000000.000500") -> dict:
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
-async def test_a_silenced_tap_is_not_charged_to_the_thread_budget(user):
+async def test_a_silenced_tap_is_still_charged_to_the_thread_budget(user):
     fe, _ = _commanded(user)
 
     await fe._on_suggestion_action(_tap(user))
 
     fe._on_message.assert_awaited_once()
-    assert fe._reply_counts.get(SESSION, 0) == (0 if user == SILENT else 1)
+    assert fe._reply_counts.get(SESSION, 0) == 1
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])

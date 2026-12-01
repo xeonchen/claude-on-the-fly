@@ -2734,10 +2734,8 @@ class SlackFrontend(Frontend):
         # pressed the button. A tap is a turn like any other, so it pays the
         # thread's budget the same way, and is charged at the same point: a tap
         # queued behind a running turn must be counted before the next gate check.
-        # A silenced presser's turn posts no reply and is not charged (ticket
-        # a4e0).
-        if not silenced:
-            self._charge_turn(chat_id)
+        # A silenced presser's turn is charged like anyone's (ticket a4e0).
+        self._charge_turn(chat_id)
         # Provenance rides in the turn's source-event block, not in the text: the
         # dispatched text stays exactly what a tap has always sent, and the block
         # says this turn was a tap on the menu at `ts`, not a message.
@@ -3926,9 +3924,9 @@ class SlackFrontend(Frontend):
         # thread is over budget we post the warning and stop here (no agent run).
         #
         # A silenced sender's `$continue` is a command like the others above, and
-        # resets nothing; its message is gated like anyone's, but no notice is
-        # scheduled for it, and its turns are not charged (below), so it neither
-        # spends nor is told about a budget that counts replies it never gets.
+        # resets nothing. Its turns are charged (below) and its message is gated
+        # like anyone's, so a looping silenced bot stays bounded, but no notice
+        # is scheduled for it: the gate only logs.
         stripped = text.strip()
         is_continue = stripped == CONTINUE_COMMAND or stripped.startswith(
             CONTINUE_COMMAND + " "
@@ -4036,9 +4034,9 @@ class SlackFrontend(Frontend):
         if self._on_message:
             # Charged only on the path that reaches the agent, so a message the
             # frontend drops never spends the thread's budget. A silenced turn
-            # posts no reply, so it spends none either (ticket a4e0).
-            if not silenced:
-                self._charge_turn(session_id)
+            # is charged too: it posts no reply, but uncharged, a looping
+            # silenced bot would get agent turns without limit (ticket a4e0).
+            self._charge_turn(session_id)
             await self._on_message(
                 session_id,
                 final_text,
