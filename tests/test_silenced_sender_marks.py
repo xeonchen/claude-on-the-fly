@@ -462,9 +462,30 @@ async def test_a_silenced_turn_posts_no_approval_card_and_is_denied():
 
     granted = await asyncio.wait_for(fe.ask_approval(_approval(), SESSION), 2)
 
-    assert granted is False
+    assert not granted
     assert _posts(fe) == []
     assert fe._pending_approvals == {}
+
+
+async def test_the_silenced_auto_deny_is_not_logged_as_an_operator_no(caplog):
+    """Critic r1 finding 5. The cooldown stays (it fails closed), but neither
+    the deny nor the cooldown's later refusal may say an operator declined."""
+    from claude_on_the_fly.approvals import ApprovalBroker, gate_from_frontend
+
+    fe = await _started_turn(SILENT)
+    broker = ApprovalBroker(gate_from_frontend(fe, SESSION), label="t")
+
+    with caplog.at_level("INFO", logger="claude_on_the_fly.approvals"):
+        first = await broker.check(_approval())
+        second = await broker.check(_approval())
+
+    assert first is False and second is False
+    lines = [r.getMessage() for r in caplog.records]
+    assert not any(
+        "operator denied" in line or "operator already declined" in line
+        for line in lines
+    ), lines
+    assert sum("auto-denied: silenced sender" in line for line in lines) == 2
 
 
 async def test_an_ordinary_turn_still_gets_its_approval_card():
