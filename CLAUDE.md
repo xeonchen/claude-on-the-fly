@@ -136,3 +136,7 @@ Settings live in `~/.claude-on-the-fly/config.yaml`; `.env` holds credentials an
 An environment variable listed in `FIELDS` keeps working and keeps winning, so nothing
 breaks for a deployment that never edits the file. `checks.fix_hint` derives "where do I
 set this" from `FIELDS`, so a moved setting cannot leave a `.env` hint behind.
+
+## Branches in this fork
+
+approved work merges into yujin-carry with --no-ff; main is a pure mirror of upstream; never commit or merge on main.
