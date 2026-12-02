@@ -592,10 +592,15 @@ async def test_model_from_a_silenced_sender_pins_nothing_and_says_nothing(user):
         assert _posts(fe) == ["Pinned to opus."]
 
 
-async def test_the_job_trigger_from_a_silenced_sender_queues_and_says_nothing():
+@pytest.mark.parametrize("owners", [None, {SPEAKER}])
+async def test_the_job_trigger_from_a_silenced_sender_queues_and_says_nothing(owners):
+    """With no owner list it used to queue and post "Queued job"; with one it
+    posted "limited to the owner". Either way the silenced room got a post."""
     fe, _ = _commanded(SILENT)
     fe._job_command = "$job"
     fe._job_queue = MagicMock()
+    if owners is not None:
+        fe._pinned_owner_sender_ids = owners
 
     await fe._ingest_event(_event(SILENT, "1790000000.000200", "$job do a thing"))
 
