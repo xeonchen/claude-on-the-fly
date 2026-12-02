@@ -547,9 +547,9 @@ async def test_an_ordinary_turn_is_still_offered_back():
 
 # ---------------------------------------------------------------------------
 # Critic r1 finding 3: no post and no ephemeral, from any path, and a
-# silenced sender's commands are not acted on. This line has no owner list,
-# no suggestion-deny refusal and no press ledger, so the tests for those
-# three paths on the 510e0ce line have nothing to cover here.
+# silenced sender's commands are not acted on. The button-press paths (the
+# suggestion-deny refusal, and the duplicate, rate-limited and ledger-failure
+# ephemerals) are covered at the end of this section.
 # ---------------------------------------------------------------------------
 
 
@@ -659,7 +659,15 @@ def _tap(user: str, ts: str = "1790000000.000500") -> dict:
         "user": {"id": user, "name": "someone"},
         "channel": {"id": ROOM},
         "message": {"ts": ts, "thread_ts": THREAD},
-        "actions": [{"text": {"text": "Do the thing"}, "block_id": "b1"}],
+        # An action_ts, so the press ledger (in tmp) can record the press.
+        "actions": [
+            {
+                "text": {"text": "Do the thing"},
+                "block_id": "b1",
+                "action_ts": "1790000001.000001",
+            }
+        ],
+        "response_url": "https://hooks.example.invalid/fake",
     }
 
 
@@ -671,6 +679,83 @@ async def test_a_silenced_tap_is_still_charged_to_the_thread_budget(user):
 
     fe._on_message.assert_awaited_once()
     assert fe._reply_counts.get(SESSION, 0) == 1
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_refused_tap_from_a_silenced_sender_posts_no_refusal(user):
+    fe, _ = _commanded(user)
+
+    with patch(
+        "claude_on_the_fly.slack.suggestion_deny.tap_refusal", return_value="matched"
+    ):
+        await fe._on_suggestion_action(_tap(user))
+
+    fe._on_message.assert_not_awaited()
+    if user == SILENT:
+        assert _posts(fe) == []
+    else:
+        assert len(_posts(fe)) == 1
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_duplicate_tap_from_a_silenced_sender_gets_no_ephemeral(user):
+    """The press ledger is writable here (DATA_DIR is a tmp dir), so the first
+    tap is recorded and the second meets only the duplicate ephemeral."""
+    from claude_on_the_fly.slack import PRESS_NOT_COUNTED
+
+    fe, _ = _commanded(user)
+    fe._respond_ephemeral = AsyncMock()  # type: ignore[method-assign]
+
+    await fe._on_suggestion_action(_tap(user))
+    await fe._on_suggestion_action(_tap(user))
+
+    assert fe._on_message.await_count == 1
+    sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
+    if user == SILENT:
+        assert sent == []
+    else:
+        assert PRESS_NOT_COUNTED["duplicate"] in sent
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_rate_limited_tap_from_a_silenced_sender_gets_no_ephemeral(user):
+    """One press a window: the second, on another menu, is rate-limited."""
+    from claude_on_the_fly.button_presses import PressRateLimit
+    from claude_on_the_fly.slack import PRESS_NOT_COUNTED
+
+    fe, _ = _commanded(user)
+    fe._respond_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._press_rate = PressRateLimit(limit=1, window=60.0, clock=lambda: 1.0)
+
+    await fe._on_suggestion_action(_tap(user, "1790000000.000500"))
+    await fe._on_suggestion_action(_tap(user, "1790000000.000600"))
+
+    assert fe._on_message.await_count == 1
+    sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
+    if user == SILENT:
+        assert sent == []
+    else:
+        assert PRESS_NOT_COUNTED["rate-limited"] in sent
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_ledger_failure_from_a_silenced_sender_gets_no_ephemeral(user):
+    """The press still reaches the agent; only its record failed."""
+    from claude_on_the_fly.button_presses import PressLedger
+    from claude_on_the_fly.slack import PRESS_NOT_COUNTED
+
+    fe, _ = _commanded(user)
+    fe._respond_ephemeral = AsyncMock()  # type: ignore[method-assign]
+
+    with patch.object(PressLedger, "append", side_effect=OSError("disk full")):
+        await fe._on_suggestion_action(_tap(user))
+
+    assert fe._on_message.await_count == 1
+    sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
+    if user == SILENT:
+        assert sent == []
+    else:
+        assert PRESS_NOT_COUNTED["ledger-write-failed"] in sent
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
