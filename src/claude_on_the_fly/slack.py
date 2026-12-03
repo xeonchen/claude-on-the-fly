@@ -703,9 +703,6 @@ PRESS_NOT_COUNTED = {
     "ledger-write-failed": (
         "This press was passed on, but it may not have been recorded."
     ),
-    "rate-limited": (
-        "This press was not counted: too many presses in a minute, press again shortly."
-    ),
 }
 # Prompt characters per listed row. Long enough to recognise the job you asked
 # for, short enough that ten of them stay one screen.
@@ -1501,7 +1498,6 @@ class SlackFrontend(Frontend):
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
         self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
-        self._press_rate = button_presses.PressRateLimit()
         self._active_channels: dict[str, str] = {}  # channel_id -> last event_ts
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
@@ -1738,17 +1734,46 @@ class SlackFrontend(Frontend):
         The marker is written only once the ledger exists, so its presence says
         this running process records presses. A failure here costs the ledger,
         never the connection: presses still dispatch, and each one logs a
-        `ledger-write-failed` drop line.
+        `ledger-write-failed` drop line. A failure of the marker alone (no
+        `ps`) leaves no marker, and presses are still recorded.
         """
         # An old marker goes first, so a failure below leaves none behind.
         button_presses.withdraw_marker(self._press_marker)
         try:
             self._press_ledger.ensure()
+        except OSError as exc:
+            logger.error("press ledger: cannot open at start: %s", exc)
+            return
+        try:
             button_presses.write_marker(
                 self._press_marker, ledger_name=button_presses.LEDGER_NAME
             )
+        except button_presses.StartTimeError as exc:
+            logger.error(
+                "press ledger: cannot write the start-up marker, which needs `ps` "
+                "to read this process's start time: %s; no marker written, "
+                "presses are still recorded",
+                exc,
+            )
         except OSError as exc:
-            logger.error("press ledger: cannot open at start: %s", exc)
+            logger.error(
+                "press ledger: cannot write the start-up marker: %s; no marker "
+                "written, presses are still recorded",
+                exc,
+            )
+
+    def _press_seen(self, key: tuple[str, str, str]) -> bool:
+        """Whether the ledger already holds `key`.
+
+        A ledger that cannot be read answers False, so duplicate protection is
+        off until it reads again; the start-up marker is withdrawn then, exactly
+        as for a failed append, so readers stop trusting it until a restart.
+        """
+        ledger = self._press_ledger
+        seen = ledger.has(key)
+        if ledger.read_failed:
+            button_presses.withdraw_marker(self._press_marker)
+        return seen
 
     @property
     def _failed_events(self) -> FailedSlackEvents:
@@ -2494,7 +2519,7 @@ class SlackFrontend(Frontend):
         # awaits.
         key = (channel, ts, block_id)
         if channel and ts:
-            if key in self._spent_menus or self._press_ledger.has(key):
+            if key in self._spent_menus or self._press_seen(key):
                 drop("duplicate")
                 await self._respond_ephemeral(
                     response_url, PRESS_NOT_COUNTED["duplicate"]
@@ -2533,15 +2558,6 @@ class SlackFrontend(Frontend):
             )
             await self._post_notice(
                 channel, thread_ts or ts or None, suggestion_deny.REFUSAL_TEXT
-            )
-            return
-        if not self._press_rate.allow(sender_id):
-            # Unspent again, still before any await, so the same press can be
-            # made once the window has room; the menu is left as it was.
-            self._spent_menus.pop(key, None)
-            drop("rate-limited")
-            await self._respond_ephemeral(
-                response_url, PRESS_NOT_COUNTED["rate-limited"]
             )
             return
         # A tap can arrive after a restart or a cap eviction emptied _sessions,
@@ -2840,8 +2856,9 @@ class SlackFrontend(Frontend):
     ) -> bool:
         """Rewrite the clicked message, collapsing the pressed menu to a status line.
 
-        `mark` leads the line: ✓ for a pick that was sent, anything else for one
-        that was not, so a reader scrolling back never takes a refusal for a send.
+        `mark` leads the line: ✓ for a counted pick, anything else for one that
+        was not (a refused tap, an unrecorded press), so a reader scrolling back
+        never takes one for the other.
         Returns whether the pressed block was retired as asked: False when the
         payload was incomplete, the update failed, or no block carried
         `block_id`. In that last case nothing is retired: collapsing every menu
