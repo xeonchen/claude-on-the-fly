@@ -1473,7 +1473,13 @@ class PermissionService:
         runner = web.AppRunner(app, access_log_class=_RedactingAccessLogger)
         await runner.setup()
         site = web.TCPSite(runner, host, port)
-        await site.start()
+        try:
+            await site.start()
+        except BaseException:
+            # The runner is set up but not yet stored, so stop() cannot reach it;
+            # left here it would hold its resources with no owner to release them.
+            await runner.cleanup()
+            raise
         self._runner = runner
         self._port = runner.addresses[0][1]
         logger.info("permissions[%s]: deciding on %s:%d", self.label, host, self._port)

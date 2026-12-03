@@ -90,6 +90,10 @@ def bare_orchestrator(tmp_path):
     orch._running = {}
     orch._offer_back = AsyncMock()
     orch._frontend = SimpleNamespace(retire_failed_turn=AsyncMock())
+    # _drain marks each turn's end on the per-session listener managers; this
+    # orchestrator bypasses __init__, so say there are none.
+    orch._egress = None
+    orch._permissions = None
     return orch
 
 
