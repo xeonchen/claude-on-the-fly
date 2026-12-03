@@ -446,6 +446,16 @@ class EgressProxy:
         return self._port
 
     @property
+    def grant_ttl_seconds(self) -> float:
+        """How long a host this proxy's operator approved stays approved."""
+        return self._ttl
+
+    @property
+    def answer_timeout_seconds(self) -> float:
+        """How long a CONNECT may wait on the operator's answer."""
+        return self._approvals.timeout_seconds
+
+    @property
     def _tag(self) -> str:
         """Log prefix identifying which session's proxy this is."""
         return f"egress[{self._label}]" if self._label else "egress"

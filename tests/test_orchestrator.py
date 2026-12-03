@@ -3933,6 +3933,872 @@ async def test_a_new_session_resets_the_guards_baseline(operator_settings, caplo
         await manager.close_all()
 
 
+# --- per-session listeners are released (ticket 2026-11-23-0a14) ---
+#
+# On Slack a chat is a thread, so every new thread started one approval listener
+# that nothing ever stopped: the live bridge held 113 of them. These pin the
+# release: an idle, non-busy chat's listener is stopped when another chat starts
+# one, and a hard cap bounds the map even when nothing is idle yet.
+
+
+class FakeClock:
+    """A monotonic clock the test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+async def _refuses(port: int) -> bool:
+    try:
+        _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    except OSError:
+        return True
+    writer.close()
+    await writer.wait_closed()
+    return False
+
+
+def _never_busy(_chat_id: int) -> bool:
+    return False
+
+
+_PERMISSIONS_60_30 = (
+    "permissions:\n  mode: ask\n  ttl_seconds: 60\n  timeout_seconds: 30\n"
+)
+
+
+async def test_idle_chats_release_their_approval_listeners(operator_settings):
+    """Fifty threads, each started after the last went idle past the grant TTL,
+    must not leave fifty listeners and fifty open sockets behind."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        fds_before = _open_fds()
+        for chat_id in range(1, 51):
+            await manager.env_for(chat_id, "s", Path("/tmp/ws"))
+            clock.advance(61)
+        assert len(manager._services) <= 2
+        assert _open_fds() - fds_before <= 5
+    finally:
+        await manager.close_all()
+
+
+async def test_an_evicted_chat_stops_listening(operator_settings):
+    """Popping the entry is not enough: the socket itself has to close, and the
+    guard's per-turn baseline goes with it."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        first_port = manager._services[1][1].port
+        assert not await _refuses(first_port)
+        manager._asked_before_turn[1] = 3
+        clock.advance(61)
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        assert 1 not in manager._services
+        assert 1 not in manager._asked_before_turn
+        assert await _refuses(first_port)
+    finally:
+        await manager.close_all()
+
+
+async def test_a_busy_chat_is_never_evicted(operator_settings):
+    """A turn still running may be waiting on its gate; stopping the listener under
+    it would fail that turn's next tool call."""
+    from claude_on_the_fly import cotf_approve
+
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=lambda chat: chat == 1
+    )
+    try:
+        first = await manager.env_for(1, "s", Path("/tmp/ws"))
+        for chat_id in range(2, 6):
+            clock.advance(10_000)
+            await manager.env_for(chat_id, "s", Path("/tmp/ws"))
+        assert 1 in manager._services
+        assert not await _refuses(manager._services[1][1].port)
+        again = await manager.env_for(1, "s", Path("/tmp/ws"))
+        assert again[cotf_approve.ENDPOINT_ENV] == first[cotf_approve.ENDPOINT_ENV]
+    finally:
+        await manager.close_all()
+
+
+async def test_a_chat_used_within_the_ttl_keeps_its_endpoint(operator_settings):
+    """Inside the idle bound a grant may still be live, so the chat keeps its
+    listener and its grant store."""
+    from claude_on_the_fly import cotf_approve
+
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        first = await manager.env_for(1, "s", Path("/tmp/ws"))
+        clock.advance(59)
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        assert 1 in manager._services
+        again = await manager.env_for(1, "s", Path("/tmp/ws"))
+        assert again[cotf_approve.ENDPOINT_ENV] == first[cotf_approve.ENDPOINT_ENV]
+    finally:
+        await manager.close_all()
+
+
+async def test_the_idle_bound_is_the_longer_of_ttl_and_timeout(operator_settings):
+    """An operator may take the whole answer window: a 30 s TTL with a 120 s
+    timeout must not evict a chat at 61 s."""
+    operator_settings.write_text(
+        "permissions:\n  mode: ask\n  ttl_seconds: 30\n  timeout_seconds: 120\n"
+    )
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        clock.advance(61)
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        assert 1 in manager._services
+        clock.advance(60)
+        await manager.env_for(3, "s", Path("/tmp/ws"))
+        assert 1 not in manager._services
+    finally:
+        await manager.close_all()
+
+
+async def test_turn_end_counts_as_use(operator_settings):
+    """Idle time runs from the end of the last turn, not its start: a long turn
+    that ended a moment ago is not idle."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        clock.advance(500)
+        manager.check_turn(1, Response(body="x"), "claude")
+        clock.advance(30)
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        assert 1 in manager._services
+    finally:
+        await manager.close_all()
+
+
+async def test_an_unbound_manager_evicts_nothing(operator_settings):
+    """Until something says which chats are busy, every chat counts as busy: a
+    listener kept too long is recoverable, one stopped under a live turn is not."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(StubFrontend(), "slack", clock=clock)
+    try:
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        clock.advance(10_000)
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        assert 1 in manager._services
+    finally:
+        await manager.close_all()
+
+
+async def test_the_orchestrator_wires_its_busy_check_into_permissions(
+    frontend: StubFrontend,
+) -> None:
+    """run() builds the manager before the Orchestrator exists, so it cannot be
+    handed is_busy there; the Orchestrator binds its own."""
+    permissions_manager = orchestrator_mod.SessionPermissions(frontend, "slack")
+    orch = Orchestrator(frontend, "test", permissions_manager=permissions_manager)
+    gate = asyncio.get_running_loop().create_future()
+    orch._running[42] = asyncio.ensure_future(gate)
+    try:
+        assert permissions_manager._eviction.is_busy(42)
+        assert not permissions_manager._eviction.is_busy(43)
+    finally:
+        gate.set_result(None)
+        await orch._running.pop(42)
+
+
+async def test_a_failed_turn_still_counts_as_use(frontend: StubFrontend) -> None:
+    """check_turn runs only after a turn succeeds, so the drain loop marks every
+    turn's end itself; a failed turn's grants are as fresh as a good one's."""
+    permissions_manager = MagicMock()
+    orch = Orchestrator(frontend, "test", permissions_manager=permissions_manager)
+    orch._queues[1] = asyncio.Queue()
+    orch._queues[1].put_nowait(Turn("boom"))
+    with patch.object(orch, "_process", side_effect=RuntimeError("turn failed")):
+        task = asyncio.create_task(orch._drain(1))
+        orch._running[1] = task
+        await task
+    permissions_manager.touch.assert_called_once_with(1)
+
+
+async def test_the_cap_evicts_the_least_recently_used_idle_chat(operator_settings):
+    """Inside the idle bound nothing is idle, so only the cap bounds the map. It
+    takes the least recently used chat that is not busy."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    busy = {2}
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=lambda chat: chat in busy
+    )
+    cap = orchestrator_mod.SESSION_LISTENER_CAP
+    assert cap == 64
+    try:
+        for chat_id in range(1, cap + 1):
+            await manager.env_for(chat_id, "s", Path("/tmp/ws"))
+            clock.advance(0.1)
+        assert len(manager._services) == cap
+        third_port = manager._services[3][1].port
+        # Chat 1 used again, so it is no longer the least recently used.
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        clock.advance(0.1)
+        await manager.env_for(cap + 1, "s", Path("/tmp/ws"))
+        assert len(manager._services) == cap
+        assert 1 in manager._services
+        assert 2 in manager._services, "a busy chat is skipped even when oldest"
+        assert 3 not in manager._services
+        assert await _refuses(third_port)
+    finally:
+        await manager.close_all()
+
+
+async def test_the_cap_yields_when_every_chat_is_busy(operator_settings, caplog):
+    """Nothing is stopped under a running turn, cap or not; the overflow is
+    reported instead."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=FakeClock(), is_busy=lambda _chat: True
+    )
+    cap = orchestrator_mod.SESSION_LISTENER_CAP
+    try:
+        for chat_id in range(1, cap + 1):
+            await manager.env_for(chat_id, "s", Path("/tmp/ws"))
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.orchestrator"):
+            await manager.env_for(cap + 1, "s", Path("/tmp/ws"))
+        assert len(manager._services) == cap + 1
+        assert "over the cap" in caplog.text
+    finally:
+        await manager.close_all()
+
+
+async def test_a_chat_reused_while_eviction_runs_gets_a_live_endpoint(
+    operator_settings, monkeypatch
+):
+    """Stopping a listener awaits, and other chats' turns run meanwhile. A chat
+    picked for eviction and then used again before its stop ran was handed the
+    endpoint that was about to close."""
+    from claude_on_the_fly import cotf_approve
+
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    real_stop = permissions_mod.PermissionService.stop
+    release = asyncio.Event()
+    stopping = asyncio.Event()
+
+    async def slow_stop(self):
+        if self.label == "chat 1":
+            stopping.set()
+            await release.wait()
+        await real_stop(self)
+
+    try:
+        await manager.env_for(1, "s", Path("/tmp/ws"))
+        await manager.env_for(2, "s", Path("/tmp/ws"))
+        clock.advance(61)
+        monkeypatch.setattr(permissions_mod.PermissionService, "stop", slow_stop)
+        third = asyncio.create_task(manager.env_for(3, "s", Path("/tmp/ws")))
+        await stopping.wait()
+        # Chat 1 is mid-stop; chat 2, also idle, comes back first.
+        env = await manager.env_for(2, "s", Path("/tmp/ws"))
+        release.set()
+        await third
+        port = int(env[cotf_approve.ENDPOINT_ENV].split(":")[2].split("/")[0])
+        assert not await _refuses(port)
+        assert 2 in manager._services
+    finally:
+        release.set()
+        await manager.close_all()
+
+
+async def test_a_cancel_during_eviction_still_stops_every_victim(
+    operator_settings, monkeypatch
+):
+    """The victims leave the map before the first stop, so a `$stop` landing on
+    the first one used to leave the rest listening with nothing that owns them.
+    The batch finishes, then the cancellation is re-raised."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    real_stop = permissions_mod.PermissionService.stop
+    release = asyncio.Event()
+    stopping = asyncio.Event()
+
+    async def slow_stop(self):
+        if self.label == "chat 1":
+            stopping.set()
+            await release.wait()
+        await real_stop(self)
+
+    try:
+        for chat_id in (1, 2, 3):
+            await manager.env_for(chat_id, "s", Path("/tmp/ws"))
+        ports = [manager._services[c][1].port for c in (1, 2, 3)]
+        clock.advance(61)
+        monkeypatch.setattr(permissions_mod.PermissionService, "stop", slow_stop)
+        turn = asyncio.create_task(manager.env_for(4, "s", Path("/tmp/ws")))
+        await stopping.wait()
+        turn.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        for port in ports:
+            assert await _refuses(port), port
+    finally:
+        release.set()
+        await manager.close_all()
+
+
+async def test_a_failed_start_leaves_no_last_use_behind(operator_settings, monkeypatch):
+    """A chat whose listener never started has nothing to evict; keeping its
+    last-use entry would grow that map instead."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=FakeClock(), is_busy=_never_busy
+    )
+
+    async def refuse(self, host="127.0.0.1", port=0):
+        raise OSError("no port")
+
+    monkeypatch.setattr(permissions_mod.PermissionService, "start", refuse)
+    try:
+        with pytest.raises(OSError, match="no port"):
+            await manager.env_for(1, "s", Path("/tmp/ws"))
+        assert 1 not in manager._eviction._last_used
+    finally:
+        await manager.close_all()
+
+
+async def test_a_failed_stop_on_new_still_resets_the_guards_baseline(
+    operator_settings, monkeypatch, caplog
+):
+    """The old entry leaves the map before its stop, so its baseline must leave
+    with it. Kept past a stop that raised, the next service's first turn compared
+    against the old count and was reported as unsupervised."""
+    operator_settings.write_text("permissions:\n  mode: ask\n")
+    manager = orchestrator_mod.SessionPermissions(StubFrontend(), "slack")
+    real_stop = permissions_mod.PermissionService.stop
+
+    async def broken_stop(self):
+        raise OSError("stop failed")
+
+    try:
+        await manager.env_for(6, "first", Path("/tmp/ws"))
+        old = manager._services[6][1]
+        old.requests_seen = 7
+        manager.check_turn(6, Response(body="a", tool_counts={"Bash": 1}), "codex")
+
+        monkeypatch.setattr(permissions_mod.PermissionService, "stop", broken_stop)
+        with pytest.raises(OSError, match="stop failed"):
+            await manager.env_for(6, "second", Path("/tmp/ws"))
+        monkeypatch.setattr(permissions_mod.PermissionService, "stop", real_stop)
+
+        await manager.env_for(6, "second", Path("/tmp/ws"))
+        manager._services[6][1].requests_seen = 1  # this turn did ask the gate
+        caplog.clear()
+        with caplog.at_level("ERROR", logger="claude_on_the_fly.permissions"):
+            manager.check_turn(6, Response(body="b", tool_counts={"Bash": 1}), "codex")
+        assert "ran UNSUPERVISED" not in caplog.text
+    finally:
+        await manager.close_all()
+        await real_stop(old)
+
+
+async def test_a_failed_restart_after_new_leaves_nothing_to_break_eviction(
+    operator_settings, monkeypatch
+):
+    """`/new` stopped the old service but left it in the map. When the new one
+    then failed to start, the drain's touch revived the chat, and a later eviction
+    read the stopped service's port, raised, and leaked every victim after it."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    real_start = permissions_mod.PermissionService.start
+
+    async def refuse(self, host="127.0.0.1", port=0):
+        raise OSError("no port")
+
+    try:
+        for chat_id in (1, 2, 3):
+            await manager.env_for(chat_id, "a", Path("/tmp/ws"))
+        ports = [manager._services[c][1].port for c in (1, 2, 3)]
+        monkeypatch.setattr(permissions_mod.PermissionService, "start", refuse)
+        with pytest.raises(OSError, match="no port"):
+            await manager.env_for(1, "b", Path("/tmp/ws"))
+        monkeypatch.setattr(permissions_mod.PermissionService, "start", real_start)
+        manager.touch(1)  # what the drain's finally does at the turn's end
+        clock.advance(61)
+        await manager.env_for(4, "a", Path("/tmp/ws"))
+        assert set(manager._services) == {4}
+        for port in ports:
+            assert await _refuses(port), port
+    finally:
+        await manager.close_all()
+
+
+async def test_one_bad_victim_does_not_stop_the_batch(operator_settings, caplog):
+    """A victim whose port cannot be read is reported and skipped; the rest are
+    still stopped and the evicting chat still gets its listener."""
+    operator_settings.write_text(_PERMISSIONS_60_30)
+    clock = FakeClock()
+    manager = orchestrator_mod.SessionPermissions(
+        StubFrontend(), "slack", clock=clock, is_busy=_never_busy
+    )
+    try:
+        for chat_id in (1, 2, 3):
+            await manager.env_for(chat_id, "a", Path("/tmp/ws"))
+        ports = [manager._services[c][1].port for c in (2, 3)]
+        await manager._services[1][1].stop()  # its port now raises
+        clock.advance(61)
+        with caplog.at_level("ERROR", logger="claude_on_the_fly.orchestrator"):
+            await manager.env_for(4, "a", Path("/tmp/ws"))
+        assert set(manager._services) == {4}
+        for port in ports:
+            assert await _refuses(port), port
+        assert "did not stop" in caplog.text
+    finally:
+        await manager.close_all()
+
+
+class TestFinishEvenIfCancelled:
+    async def test_a_batch_error_is_logged_and_the_cancel_still_raised(
+        self, caplog
+    ) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def batch() -> None:
+            started.set()
+            await release.wait()
+            raise RuntimeError("batch broke")
+
+        caller = asyncio.create_task(
+            orchestrator_mod._finish_even_if_cancelled(batch())
+        )
+        await started.wait()
+        caller.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with (
+            caplog.at_level("ERROR", logger="claude_on_the_fly.orchestrator"),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await caller
+        assert "batch broke" in caplog.text
+
+    async def test_the_caught_cancellation_is_the_one_re_raised(self) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def batch() -> None:
+            started.set()
+            await release.wait()
+
+        caught: list[BaseException] = []
+
+        async def caller() -> None:
+            try:
+                await orchestrator_mod._finish_even_if_cancelled(batch())
+            except asyncio.CancelledError as exc:
+                caught.append(exc)
+                raise
+
+        task = asyncio.create_task(caller())
+        await started.wait()
+        task.cancel("stop pressed")
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert caught[0].args == ("stop pressed",)
+
+
+class TestSessionEgressReleaseRace:
+    async def test_a_failed_restart_after_new_leaves_nothing_to_break_eviction(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
+        from claude_on_the_fly import egress as egress_mod
+
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        real_start = egress_mod.EgressProxy.start
+
+        async def refuse(self, host="127.0.0.1", port=0):
+            raise OSError("no port")
+
+        try:
+            for chat_id in (1, 2, 3):
+                await manager.env_for(chat_id, "a")
+            ports = [manager._proxies[c][1].port for c in (1, 2, 3)]
+            proxy = manager._proxies[2][1]
+            idle_after = max(proxy.grant_ttl_seconds, proxy.answer_timeout_seconds)
+            monkeypatch.setattr(egress_mod.EgressProxy, "start", refuse)
+            with pytest.raises(OSError, match="no port"):
+                await manager.env_for(1, "b")
+            monkeypatch.setattr(egress_mod.EgressProxy, "start", real_start)
+            manager.touch(1)
+            clock.advance(idle_after + 1)
+            await manager.env_for(4, "a")
+            assert set(manager._proxies) == {4}
+            for port in ports:
+                assert await _refuses(port), port
+        finally:
+            await manager.close_all()
+
+    async def test_one_bad_victim_does_not_stop_the_batch(
+        self, frontend: StubFrontend, caplog
+    ) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        try:
+            for chat_id in (1, 2, 3):
+                await manager.env_for(chat_id, "a")
+            ports = [manager._proxies[c][1].port for c in (2, 3)]
+            proxy = manager._proxies[2][1]
+            idle_after = max(proxy.grant_ttl_seconds, proxy.answer_timeout_seconds)
+            await manager._proxies[1][1].stop()
+            clock.advance(idle_after + 1)
+            with caplog.at_level("ERROR", logger="claude_on_the_fly.orchestrator"):
+                await manager.env_for(4, "a")
+            assert set(manager._proxies) == {4}
+            for port in ports:
+                assert await _refuses(port), port
+            assert "did not stop" in caplog.text
+        finally:
+            await manager.close_all()
+
+    async def test_a_cancel_during_eviction_still_stops_every_victim(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
+        from claude_on_the_fly import egress as egress_mod
+
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        real_stop = egress_mod.EgressProxy.stop
+        release = asyncio.Event()
+        stopping = asyncio.Event()
+
+        async def slow_stop(self):
+            if self._label == "chat 1":
+                stopping.set()
+                await release.wait()
+            await real_stop(self)
+
+        try:
+            for chat_id in (1, 2, 3):
+                await manager.env_for(chat_id, "s")
+            ports = [manager._proxies[c][1].port for c in (1, 2, 3)]
+            proxy = manager._proxies[1][1]
+            clock.advance(
+                max(proxy.grant_ttl_seconds, proxy.answer_timeout_seconds) + 1
+            )
+            monkeypatch.setattr(egress_mod.EgressProxy, "stop", slow_stop)
+            turn = asyncio.create_task(manager.env_for(4, "s"))
+            await stopping.wait()
+            turn.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+            for port in ports:
+                assert await _refuses(port), port
+        finally:
+            release.set()
+            await manager.close_all()
+
+    async def test_a_failed_start_leaves_no_last_use_behind(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
+        from claude_on_the_fly import egress as egress_mod
+
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=FakeClock(), is_busy=_never_busy
+        )
+
+        async def refuse(self, host="127.0.0.1", port=0):
+            raise OSError("no port")
+
+        monkeypatch.setattr(egress_mod.EgressProxy, "start", refuse)
+        try:
+            with pytest.raises(OSError, match="no port"):
+                await manager.env_for(1, "s")
+            assert 1 not in manager._eviction._last_used
+        finally:
+            await manager.close_all()
+
+    async def test_a_chat_reused_while_eviction_runs_gets_a_live_proxy(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
+        from claude_on_the_fly import egress as egress_mod
+
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        real_stop = egress_mod.EgressProxy.stop
+        release = asyncio.Event()
+        stopping = asyncio.Event()
+
+        async def slow_stop(self):
+            if self._label == "chat 1":
+                stopping.set()
+                await release.wait()
+            await real_stop(self)
+
+        try:
+            await manager.env_for(1, "s")
+            await manager.env_for(2, "s")
+            proxy = manager._proxies[1][1]
+            clock.advance(
+                max(proxy.grant_ttl_seconds, proxy.answer_timeout_seconds) + 1
+            )
+            monkeypatch.setattr(egress_mod.EgressProxy, "stop", slow_stop)
+            third = asyncio.create_task(manager.env_for(3, "s"))
+            await stopping.wait()
+            await manager.env_for(2, "s")
+            release.set()
+            await third
+            assert 2 in manager._proxies
+            assert not await _refuses(manager._proxies[2][1].port)
+        finally:
+            release.set()
+            await manager.close_all()
+
+
+class TestSessionEgressRelease:
+    """SessionEgress keeps one CONNECT proxy per chat the same way, so it leaked
+    the same way. Its grants last the proxy's grant TTL; the operator's answer
+    window is the approval broker's timeout."""
+
+    @staticmethod
+    def _idle_after(manager: orchestrator_mod.SessionEgress, chat_id: int) -> float:
+        proxy = manager._proxies[chat_id][1]
+        return max(proxy.grant_ttl_seconds, proxy._approvals.timeout_seconds)
+
+    async def test_idle_chats_release_their_proxies(
+        self, frontend: StubFrontend
+    ) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        try:
+            fds_before = _open_fds()
+            await manager.env_for(1, "s")
+            idle_after = self._idle_after(manager, 1)
+            for chat_id in range(2, 51):
+                clock.advance(idle_after + 1)
+                await manager.env_for(chat_id, "s")
+            assert len(manager._proxies) <= 2
+            assert _open_fds() - fds_before <= 5
+        finally:
+            await manager.close_all()
+
+    async def test_an_evicted_chat_stops_listening(
+        self, frontend: StubFrontend
+    ) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        try:
+            await manager.env_for(1, "s")
+            first_port = manager._proxies[1][1].port
+            assert not await _refuses(first_port)
+            clock.advance(self._idle_after(manager, 1) + 1)
+            await manager.env_for(2, "s")
+            assert 1 not in manager._proxies
+            assert await _refuses(first_port)
+        finally:
+            await manager.close_all()
+
+    async def test_a_busy_chat_is_never_evicted(self, frontend: StubFrontend) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=lambda chat: chat == 1
+        )
+        try:
+            first = await manager.env_for(1, "s")
+            for chat_id in range(2, 6):
+                clock.advance(100_000)
+                await manager.env_for(chat_id, "s")
+            assert 1 in manager._proxies
+            assert await manager.env_for(1, "s") == first
+        finally:
+            await manager.close_all()
+
+    async def test_a_chat_used_within_the_ttl_keeps_its_proxy(
+        self, frontend: StubFrontend
+    ) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        try:
+            first = await manager.env_for(1, "s")
+            clock.advance(self._idle_after(manager, 1) - 1)
+            await manager.env_for(2, "s")
+            assert 1 in manager._proxies
+            assert await manager.env_for(1, "s") == first
+        finally:
+            await manager.close_all()
+
+    async def test_turn_end_counts_as_use(self, frontend: StubFrontend) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=_never_busy
+        )
+        try:
+            await manager.env_for(1, "s")
+            idle_after = self._idle_after(manager, 1)
+            clock.advance(idle_after * 2)
+            manager.touch(1)
+            clock.advance(idle_after - 1)
+            await manager.env_for(2, "s")
+            assert 1 in manager._proxies
+        finally:
+            await manager.close_all()
+
+    async def test_the_cap_evicts_the_least_recently_used_idle_chat(
+        self, frontend: StubFrontend
+    ) -> None:
+        clock = FakeClock()
+        busy = {2}
+        manager = orchestrator_mod.SessionEgress(
+            frontend, clock=clock, is_busy=lambda chat: chat in busy
+        )
+        cap = orchestrator_mod.SESSION_LISTENER_CAP
+        try:
+            for chat_id in range(1, cap + 1):
+                await manager.env_for(chat_id, "s")
+                clock.advance(0.1)
+            assert len(manager._proxies) == cap
+            third_port = manager._proxies[3][1].port
+            await manager.env_for(1, "s")
+            clock.advance(0.1)
+            await manager.env_for(cap + 1, "s")
+            assert len(manager._proxies) == cap
+            assert 1 in manager._proxies
+            assert 2 in manager._proxies
+            assert 3 not in manager._proxies
+            assert await _refuses(third_port)
+        finally:
+            await manager.close_all()
+
+    async def test_an_unbound_manager_evicts_nothing(
+        self, frontend: StubFrontend
+    ) -> None:
+        clock = FakeClock()
+        manager = orchestrator_mod.SessionEgress(frontend, clock=clock)
+        try:
+            await manager.env_for(1, "s")
+            clock.advance(100_000)
+            await manager.env_for(2, "s")
+            assert 1 in manager._proxies
+        finally:
+            await manager.close_all()
+
+    async def test_the_orchestrator_wires_its_busy_check_into_egress(
+        self, frontend: StubFrontend
+    ) -> None:
+        egress_manager = orchestrator_mod.SessionEgress(frontend)
+        orch = Orchestrator(frontend, "test", egress_manager=egress_manager)
+        gate = asyncio.get_running_loop().create_future()
+        orch._running[42] = asyncio.ensure_future(gate)
+        try:
+            assert egress_manager._eviction.is_busy(42)
+            assert not egress_manager._eviction.is_busy(43)
+        finally:
+            gate.set_result(None)
+            await orch._running.pop(42)
+
+    async def test_a_failed_turn_still_counts_as_use(
+        self, frontend: StubFrontend
+    ) -> None:
+        egress_manager = MagicMock()
+        orch = Orchestrator(frontend, "test", egress_manager=egress_manager)
+        orch._queues[1] = asyncio.Queue()
+        orch._queues[1].put_nowait(Turn("boom"))
+        with patch.object(orch, "_process", side_effect=RuntimeError("turn failed")):
+            task = asyncio.create_task(orch._drain(1))
+            orch._running[1] = task
+            await task
+        egress_manager.touch.assert_called_once_with(1)
+
+
+async def test_permission_service_start_failure_releases_its_runner(
+    monkeypatch,
+) -> None:
+    """A bind failure after runner.setup() left the runner set up and unowned:
+    nothing held a reference, so nothing could ever clean it up."""
+    from aiohttp import web
+
+    from claude_on_the_fly.approvals import ApprovalBroker, RecordingGate, tool_policy
+
+    cleaned: list[object] = []
+    real_cleanup = web.AppRunner.cleanup
+
+    async def spy_cleanup(self):
+        cleaned.append(self)
+        await real_cleanup(self)
+
+    async def refuse(self):
+        raise OSError("address in use")
+
+    monkeypatch.setattr(web.AppRunner, "cleanup", spy_cleanup)
+    monkeypatch.setattr(web.TCPSite, "start", refuse)
+    service = permissions_mod.PermissionService(
+        broker=ApprovalBroker(
+            RecordingGate(default=True), policies={"tool": tool_policy()}
+        ),
+        workspace=Path("/tmp/ws"),
+    )
+    with pytest.raises(OSError, match="address in use"):
+        await service.start()
+    assert len(cleaned) == 1
+    assert service._runner is None
+
+
 class TestSuggestionsParsing:
     def test_no_block_leaves_body_untouched(self):
         body, labels = _extract_suggestions("plain reply")
