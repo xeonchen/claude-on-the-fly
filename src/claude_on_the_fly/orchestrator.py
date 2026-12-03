@@ -11,7 +11,7 @@ import re
 import signal
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -389,6 +389,136 @@ class IdleReading:
     cache_ttl_s: int
 
 
+# Most per-chat listeners a session manager holds before it stops the least
+# recently used one that is not busy. The idle rule alone keeps only chats used
+# within one grant TTL; the cap is for a burst inside that window. The live bridge
+# saw about 22 new threads a day (2026-11-23), so 64 is far above its real
+# concurrency. The cap is per manager: SessionPermissions and SessionEgress can
+# hold 128 listening sockets between them, against a soft fd limit of 256 on a
+# default macOS shell, so the rest of the daemon still has room.
+SESSION_LISTENER_CAP = 64
+
+
+def _always_busy(_chat_id: int) -> bool:
+    return True
+
+
+async def _finish_even_if_cancelled(batch: Awaitable[None]) -> None:
+    """Run `batch` to the end, then re-raise any cancellation that arrived.
+
+    For stopping listeners already taken out of their map: once popped, nothing
+    else owns them, so a `$stop` landing mid-batch must not leave the rest
+    listening. The batch runs as its own task behind a shield; the caller waits
+    for it however many times it is cancelled, and re-raises after.
+
+    The cancellation re-raised is the one caught, so its message survives. It
+    outranks the batch's own failure: the caller asked to stop, so that is what it
+    gets, and the failure goes to the log instead.
+    """
+    task = asyncio.ensure_future(batch)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if task.cancelled():
+                raise
+            cancelled = exc
+        except Exception:
+            # The batch failed; the loop ends because the task is done, and the
+            # failure is raised or logged below.
+            pass
+    if cancelled is None:
+        task.result()
+        return
+    failure = None if task.cancelled() else task.exception()
+    if failure is not None:
+        logger.error(
+            "listener release batch failed after a cancellation", exc_info=failure
+        )
+    raise cancelled
+
+
+class _ListenerEviction:
+    """Which per-chat listeners may be stopped, and when.
+
+    SessionEgress and SessionPermissions each start one loopback listener per
+    chat, and on Slack a chat is a thread, so a map that only ever grows leaks one
+    socket per thread for the life of the daemon (ticket 2026-11-23-0a14). This
+    holds the one rule both use: a chat that is not busy, and has gone unused for
+    longer than any grant it holds could still be live, gives its listener up.
+
+    Until an `is_busy` is bound, every chat counts as busy. A listener kept too
+    long is recoverable; one stopped under a running turn fails that turn.
+    """
+
+    def __init__(
+        self,
+        *,
+        is_busy: Callable[[int], bool] | None,
+        clock: Callable[[], float],
+        label: str,
+        cap: int = SESSION_LISTENER_CAP,
+    ) -> None:
+        self.is_busy: Callable[[int], bool] = is_busy or _always_busy
+        self._clock = clock
+        self._label = label
+        self._cap = cap
+        # chat_id -> monotonic time of its last use: a spawn or a turn's end.
+        self._last_used: dict[int, float] = {}
+
+    def touch(self, chat_id: int) -> None:
+        self._last_used[chat_id] = self._clock()
+
+    def forget(self, chat_id: int) -> None:
+        self._last_used.pop(chat_id, None)
+
+    def clear(self) -> None:
+        self._last_used.clear()
+
+    def victims(
+        self,
+        live: Iterable[int],
+        *,
+        keep: int,
+        idle_after: Callable[[int], float],
+    ) -> list[int]:
+        """The chats in `live`, other than `keep`, whose listeners should stop.
+
+        `idle_after(chat_id)` is how long that chat's grants could still be live.
+        A chat with no recorded use counts as idle for ever: nothing can say when
+        it was last needed, and keeping it is how the map grew without bound.
+        """
+        now = self._clock()
+        others = [chat_id for chat_id in live if chat_id != keep]
+        idle = [
+            chat_id
+            for chat_id in others
+            if now - self._last_used.get(chat_id, float("-inf")) > idle_after(chat_id)
+            and not self.is_busy(chat_id)
+        ]
+        # The cap bounds the map when nothing is idle yet: room is made for
+        # `keep`'s listener by taking the least recently used chats that are not
+        # busy, grants and all. A burst of new threads inside one TTL is the case.
+        kept = [chat_id for chat_id in others if chat_id not in idle]
+        excess = len(kept) + 1 - self._cap
+        if excess > 0:
+            idle_lru = sorted(
+                (chat_id for chat_id in kept if not self.is_busy(chat_id)),
+                key=lambda chat_id: self._last_used.get(chat_id, float("-inf")),
+            )
+            idle.extend(idle_lru[:excess])
+            if len(idle_lru) < excess:
+                logger.warning(
+                    "%s: %d listeners, over the cap of %d, and every other chat "
+                    "is busy; none stopped",
+                    self._label,
+                    len(kept) + 1 - len(idle_lru),
+                    self._cap,
+                )
+        return idle
+
+
 class SessionEgress:
     """One CONNECT proxy, with its own grant store, per session.
 
@@ -407,21 +537,92 @@ class SessionEgress:
     the previous session's grants rather than inheriting them.
     """
 
-    def __init__(self, frontend: Frontend, *, ask: bool = True) -> None:
+    def __init__(
+        self,
+        frontend: Frontend,
+        *,
+        ask: bool = True,
+        is_busy: Callable[[int], bool] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._frontend = frontend
         # False under `sandbox.egress: open`. Held here rather than read per
         # session because it is startup-fixed, like the decision to build this
         # object at all.
         self._ask = ask
         self._proxies: dict[int, tuple[str, egress.EgressProxy]] = {}
+        self._eviction = _ListenerEviction(is_busy=is_busy, clock=clock, label="egress")
+
+    def bind_is_busy(self, is_busy: Callable[[int], bool]) -> None:
+        """Say which chats have a turn running, so their proxies are kept.
+
+        A method rather than only a constructor argument because the sandbox
+        startup builds this before the Orchestrator whose is_busy it needs.
+        """
+        self._eviction.is_busy = is_busy
+
+    def touch(self, chat_id: int) -> None:
+        """Record a use of this chat's proxy, if it has one."""
+        if chat_id in self._proxies:
+            self._eviction.touch(chat_id)
+
+    async def _release_idle(self, *, keep: int) -> None:
+        """Stop every other chat's proxy that is idle and not busy, or that the
+        cap needs. Idle means unused for longer than that proxy's grant TTL and
+        its answer window, whichever is longer."""
+
+        def idle_after(chat_id: int) -> float:
+            proxy = self._proxies[chat_id][1]
+            return max(proxy.grant_ttl_seconds, proxy.answer_timeout_seconds)
+
+        # Every victim leaves the map before the first await. A stop yields, and
+        # a chat whose turn arrives meanwhile must start a fresh proxy rather
+        # than be handed the one about to close.
+        released: list[tuple[int, egress.EgressProxy]] = []
+        for chat_id in self._eviction.victims(
+            list(self._proxies), keep=keep, idle_after=idle_after
+        ):
+            released.append((chat_id, self._proxies.pop(chat_id)[1]))
+            self._eviction.forget(chat_id)
+        if released:
+            await _finish_even_if_cancelled(self._stop_released(released))
+
+    @staticmethod
+    async def _stop_released(released: list[tuple[int, egress.EgressProxy]]) -> None:
+        for chat_id, proxy in released:
+            # Read inside the try: a proxy already stopped raises on .port, and
+            # one bad entry must not end the batch with the rest still listening.
+            port: int | str = "?"
+            try:
+                port = proxy.port
+                await proxy.stop()
+            except Exception:
+                logger.exception(
+                    "egress: chat %s proxy on 127.0.0.1:%s did not stop", chat_id, port
+                )
+                continue
+            logger.info(
+                "egress: chat %s released 127.0.0.1:%s (idle or over the cap), "
+                "grants dropped",
+                chat_id,
+                port,
+            )
 
     async def env_for(self, chat_id: int, session: str) -> dict[str, str]:
         """Proxy env for this session, starting a proxy the first time."""
+        self._eviction.touch(chat_id)
         existing = self._proxies.get(chat_id)
         if existing is not None and existing[0] == session:
             return existing[1].proxy_env()
+        # Only on the path that starts a proxy: that is the path that grows the
+        # map, so releasing here keeps it bounded by the chats in use.
+        await self._release_idle(keep=chat_id)
         if existing is not None:
-            # Session changed under this chat: the old grants died with it.
+            # Session changed under this chat: the old grants died with it. Out of
+            # the map before the stop, so a failed start below cannot leave a
+            # stopped proxy there for a later eviction to trip on.
+            if self._proxies.get(chat_id) is existing:
+                del self._proxies[chat_id]
             await existing[1].stop()
             logger.info("egress: chat %s session changed, grants dropped", chat_id)
         # Both the proxy and its grant store carry the chat label, so every gate
@@ -435,7 +636,14 @@ class SessionEgress:
             label=label,
         )
         proxy = egress.EgressProxy(approvals, label=label, ask=self._ask)
-        await proxy.start()
+        try:
+            await proxy.start()
+        except BaseException:
+            # This chat now has no proxy in the map: none started, and on a session
+            # change the old one was taken out and stopped above. Drop the last use
+            # the top of this call recorded rather than keep it for ever.
+            self._eviction.forget(chat_id)
+            raise
         self._proxies[chat_id] = (session, proxy)
         logger.info(
             "egress: chat %s -> 127.0.0.1:%d (own grant store, session %s)",
@@ -450,6 +658,7 @@ class SessionEgress:
         for _session, proxy in list(self._proxies.values()):
             await proxy.stop()
         self._proxies.clear()
+        self._eviction.clear()
 
 
 class SessionPermissions:
@@ -462,10 +671,20 @@ class SessionPermissions:
     are `permissions.mode`, and neither implies the other.
     """
 
-    def __init__(self, frontend: Frontend, platform: str) -> None:
+    def __init__(
+        self,
+        frontend: Frontend,
+        platform: str,
+        *,
+        is_busy: Callable[[int], bool] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._frontend = frontend
         self._platform = platform
         self._services: dict[int, tuple[str, permissions.PermissionService]] = {}
+        self._eviction = _ListenerEviction(
+            is_busy=is_busy, clock=clock, label="permissions"
+        )
         # chat_id -> the service's request total as of the end of the last turn.
         # The guard needs a per-turn delta, not a lifetime count: a session that
         # asked once and then lost its gate would otherwise pass every later check
@@ -479,6 +698,7 @@ class SessionPermissions:
         resolved = permissions.configured()
         if not resolved.enabled:
             return {}
+        self._eviction.touch(chat_id)
         existing = self._services.get(chat_id)
         if existing is not None and existing[0] == session:
             existing[1].update_timing(
@@ -486,11 +706,23 @@ class SessionPermissions:
                 timeout_seconds=resolved.timeout_seconds,
             )
             return self._env(existing[1])
+        # Only on the path that starts a listener: that is the path that grows
+        # the map, so releasing here keeps it bounded by the chats in use.
+        await self._release_idle(
+            keep=chat_id,
+            configured=max(resolved.ttl_seconds, resolved.timeout_seconds),
+        )
         if existing is not None:
-            await existing[1].stop()
+            # Out of the map before the stop, so a failed start below cannot
+            # leave a stopped service there for a later eviction to trip on.
+            if self._services.get(chat_id) is existing:
+                del self._services[chat_id]
             # The replacement service starts its count at zero, so a stale
-            # baseline here would make the first turn's delta negative.
+            # baseline here would make the first turn's delta negative. Dropped
+            # with the entry, before the await, so a stop that raises or is
+            # cancelled cannot leave it behind.
             self._asked_before_turn.pop(chat_id, None)
+            await existing[1].stop()
             logger.info("permissions: chat %s session changed, grants dropped", chat_id)
         label = f"chat {chat_id}"
         service = permissions.PermissionService(
@@ -508,7 +740,14 @@ class SessionPermissions:
             ),
             notify=self._notifier(chat_id),
         )
-        await service.start()
+        try:
+            await service.start()
+        except BaseException:
+            # This chat now has no service in the map: none started, and on a
+            # session change the old one was taken out and stopped above. Drop the
+            # last use the top of this call recorded rather than keep it for ever.
+            self._eviction.forget(chat_id)
+            raise
         self._services[chat_id] = (session, service)
         logger.info(
             "permissions: chat %s -> 127.0.0.1:%d (own grant store, session %s, "
@@ -519,6 +758,71 @@ class SessionPermissions:
             service.tmux_session,
         )
         return self._env(service)
+
+    def bind_is_busy(self, is_busy: Callable[[int], bool]) -> None:
+        """Say which chats have a turn running, so their listeners are kept.
+
+        A method rather than only a constructor argument because run() builds
+        this before the Orchestrator whose is_busy it needs.
+        """
+        self._eviction.is_busy = is_busy
+
+    def touch(self, chat_id: int) -> None:
+        """Record a use of this chat's listener, if it has one."""
+        if chat_id in self._services:
+            self._eviction.touch(chat_id)
+
+    async def _release_idle(self, *, keep: int, configured: float) -> None:
+        """Stop every other chat's listener that is idle and not busy.
+
+        The bound per chat is the longest of the configured TTL and timeout and
+        the ones that chat's own service was built or last updated with: a grant
+        it issued under a longer TTL is still honoured until that runs out.
+        """
+
+        def idle_after(chat_id: int) -> float:
+            service = self._services[chat_id][1]
+            return max(configured, service.ttl_seconds, service.broker.timeout_seconds)
+
+        # Every victim leaves the map before the first await. A stop yields, and
+        # a chat whose turn arrives meanwhile must start a fresh listener rather
+        # than be handed the one about to close.
+        released: list[tuple[int, permissions.PermissionService]] = []
+        for chat_id in self._eviction.victims(
+            list(self._services), keep=keep, idle_after=idle_after
+        ):
+            released.append((chat_id, self._services.pop(chat_id)[1]))
+            self._asked_before_turn.pop(chat_id, None)
+            self._eviction.forget(chat_id)
+        if released:
+            await _finish_even_if_cancelled(self._stop_released(released))
+
+    @staticmethod
+    async def _stop_released(
+        released: list[tuple[int, permissions.PermissionService]],
+    ) -> None:
+        for chat_id, service in released:
+            # Read inside the try: a service already stopped raises on .port, and
+            # one bad entry must not end the batch with the rest still listening.
+            port: int | str = "?"
+            try:
+                port = service.port
+                await service.stop()
+            except Exception:
+                # Another chat's turn is starting; a listener that would not
+                # close is reported, not allowed to fail that turn.
+                logger.exception(
+                    "permissions: chat %s listener on 127.0.0.1:%s did not stop",
+                    chat_id,
+                    port,
+                )
+                continue
+            logger.info(
+                "permissions: chat %s released 127.0.0.1:%s (idle or over the "
+                "cap), grants dropped",
+                chat_id,
+                port,
+            )
 
     def _notifier(self, chat_id: int) -> Callable[[str], Awaitable[None]]:
         """How a permission service reaches the conversation it belongs to.
@@ -565,6 +869,9 @@ class SessionPermissions:
         entry = self._services.get(chat_id)
         if entry is None:
             return
+        # Idle time runs from the turn's end: a long turn that just finished has
+        # grants that may be minutes old, not as old as the turn.
+        self._eviction.touch(chat_id)
         total = entry[1].requests_seen
         asked_this_turn = total - self._asked_before_turn.get(chat_id, 0)
         self._asked_before_turn[chat_id] = total
@@ -578,6 +885,8 @@ class SessionPermissions:
         for _session, service in list(self._services.values()):
             await service.stop()
         self._services.clear()
+        self._asked_before_turn.clear()
+        self._eviction.clear()
 
 
 class Orchestrator:
@@ -605,6 +914,12 @@ class Orchestrator:
         self._egress = egress_manager
         # None when approvals are off, which keeps the spawn env untouched.
         self._permissions = permissions_manager
+        # run() builds the manager before this object exists, so the busy check
+        # its listener eviction needs is bound here rather than passed in there.
+        if permissions_manager is not None:
+            permissions_manager.bind_is_busy(self.is_busy)
+        if egress_manager is not None:
+            egress_manager.bind_is_busy(self.is_busy)
         # Daemon-wide service, but each turn receives a token bound to its own
         # workspace before the backend process is spawned.
         self._commands = command_broker
@@ -722,6 +1037,13 @@ class Orchestrator:
 
     def is_busy(self, chat_id: int) -> bool:
         return chat_id in self._running and not self._running[chat_id].done()
+
+    def _touch_listeners(self, chat_id: int) -> None:
+        """Mark this chat's per-session listeners as just used."""
+        if self._egress is not None:
+            self._egress.touch(chat_id)
+        if self._permissions is not None:
+            self._permissions.touch(chat_id)
 
     def queue_size(self, chat_id: int) -> int:
         queue = self._queues.get(chat_id)
@@ -1019,6 +1341,10 @@ class Orchestrator:
                             )
                         if parked:
                             await self._offer_back(entry)
+                finally:
+                    # Every turn's end counts as a use, a failed one included:
+                    # check_turn is reached only when the turn succeeded.
+                    self._touch_listeners(chat_id)
         finally:
             if self._running.get(chat_id) is asyncio.current_task():
                 self._running.pop(chat_id, None)
