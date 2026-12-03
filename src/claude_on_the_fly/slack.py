@@ -156,7 +156,8 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 # Progress goes only where the audience asked for this turn. In a shared channel
 # there is no reply budget protecting bystanders from it (interim posts do not
 # increment one), so narration would land on people who never asked a question.
-_INTERIM_CHANNEL_TYPES = frozenset({"im", "mpim"})
+# Only a 1:1 DM: a group DM has readers other than the asker (ticket c1dc).
+_INTERIM_CHANNEL_TYPES = frozenset({"im"})
 
 
 # Bot-token-only slash command, opt-in: unset registers no command at all, and
@@ -4637,9 +4638,18 @@ class SlackFrontend(Frontend):
         same path for no gain. The budget is charged at dispatch instead, where a
         message becomes a turn, and a progress line is not one.
 
-        DMs and group DMs only. That exemption from the reply budget is exactly why
-        — in a channel, nothing at all would cap how much narration a heavy turn
-        pushes at people who are not in the conversation.
+        A 1:1 DM that only an owner can read, and nowhere else. That exemption
+        from the reply budget is one reason — in a channel, nothing at all would
+        cap how much narration a heavy turn pushes at people who are not in the
+        conversation. The other is who can read the room: narration is the
+        agent's text before the final reply is checked, so in a room a non-owner
+        can read (a group DM, a colleague's DM with the bot) it would leak what
+        the reply would be held for. That check is on the room's membership
+        itself, not on the hold names and patterns, so it is stricter than the
+        final reply's: with no hold rules configured, a colleague's DM still gets
+        no progress. Without `slack.owner_senders` every human counts as a
+        non-owner, so progress posts nowhere at all; that is intended (fail
+        closed). Each skip logs one INFO line saying why.
 
         Records the ts for the same reason every other post here does — under a
         user token our own message comes back as an event, and `_catchup` re-reads
@@ -4653,17 +4663,26 @@ class SlackFrontend(Frontend):
         if self._in_flight_reply_suppressed.get(chat_id, False):
             logger.debug("progress: omitted for silenced sender in %s", channel)
             return
-        # Async and last of the three guards, so a cheap sync check never pays for
-        # a lookup. `_channel_type` is cache-first and returns "" when
+        # Async, after the sync guards, so a cheap sync check never pays for a
+        # lookup. `_channel_type` is cache-first and returns "" when
         # conversations_info fails — "" is not in the set, so a failed lookup
         # means no post. Fail-closed on purpose: a missed progress line costs one
         # silent turn, a wrong one puts narration in a team channel.
         if await self._channel_type(channel) not in _INTERIM_CHANNEL_TYPES:
-            logger.debug("progress: omitted outside a DM/group DM in %s", channel)
+            logger.info("progress: omitted in %s: not a 1:1 DM", channel)
             return
-        # NOT run through the shared-room check (`send` is): a group DM, or a
-        # colleague's DM with the bot, would see progress text naming whatever
-        # slack.shared_room_* lists. Off unless interim progress is enabled.
+        # Then who can read the room, from its membership alone. Not
+        # `_shared_room`, which answers None whenever no hold rules are set,
+        # before it looks at the room: narration is not checked text, so it must
+        # not post where a non-owner can read, rules or no rules. `is_shared`
+        # fails toward shared, and without an owner list every human is a
+        # non-owner, so then nothing posts. After the type check on purpose, so
+        # the cheap check runs first.
+        if await self._rooms.is_shared(channel):
+            logger.info(
+                "progress: omitted in %s: readable by a non-owner", channel
+            )
+            return
         logger.info("slack %s/%s ~> %s", channel, thread_ts, logs.redact(text))
         chunk = _fit_progress_chunk(f"{INTERIM_PREFIX} {to_mrkdwn(text)}")
         messages = self._progress_messages.get(chat_id)
