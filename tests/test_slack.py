@@ -1359,14 +1359,22 @@ class TestSend:
 # ---------------------------------------------------------------------------
 
 
-def _seed_progress_route(frontend, channel_type: str | None = "im") -> int:
+def _seed_progress_route(
+    frontend, channel_type: str | None = "im", *, owner_only: bool = True
+) -> int:
     """Route + channel type + an ok response.
 
     The shared fixture's `chat_postMessage` has no `return_value`, so `resp["ts"]`
     would otherwise be a MagicMock; and its `conversations_info` stub answers with
     a channel that is neither an im nor an mpim, so an unseeded type cache
     resolves to "channel" and nothing posts.
+
+    `owner_only` stubs the room check to say only an owner can read C1, since
+    the fixture's client has no members to read; pass False to keep the real
+    `SlackRooms` (its client then has to be seeded by the caller).
     """
+    if owner_only:
+        frontend._rooms.is_shared = AsyncMock(return_value=False)
     session_id = _session_key("C1", "t1")
     frontend._sessions[session_id] = ("C1", "t1")
     if channel_type is not None:
@@ -1426,13 +1434,6 @@ class TestSendProgress:
         )
         assert frontend._reply_counts[session_id] == 1
 
-    async def test_a_group_dm_is_allowed(self, frontend):
-        session_id = _seed_progress_route(frontend, "mpim")
-
-        await frontend.send_progress(session_id, "working")
-
-        frontend._app.client.chat_postMessage.assert_awaited_once()
-
     async def test_a_shared_channel_gets_no_progress(self, frontend, caplog):
         """Interim posts bypass the reply budget, so nothing would cap how much
         narration a heavy turn pushes at bystanders."""
@@ -1442,7 +1443,7 @@ class TestSendProgress:
             await frontend.send_progress(session_id, "working")
 
         frontend._app.client.chat_postMessage.assert_not_awaited()
-        assert "outside a DM/group DM" in caplog.text
+        assert "not a 1:1 DM" in caplog.text
 
     async def test_an_unknown_channel_type_gets_no_progress(self, frontend):
         """Fail-closed: a missed progress line costs one silent turn, a wrong one
@@ -1699,6 +1700,165 @@ class TestSendProgress:
         await frontend.send_progress(session_id, "working")
 
         assert list(frontend._our_sent_timestamps) == []
+
+
+class TestSendProgressOwnerOnlyDm:
+    """Interim narration posts only into a 1:1 DM that only an owner can read
+    (ticket c1dc). A group DM, any channel, and any room the shared-room facts
+    say a non-owner can read get nothing, with one INFO line saying why."""
+
+    @pytest.fixture(autouse=True)
+    def _interim_on(self, monkeypatch):
+        monkeypatch.setenv("COTF_INTERIM_PROGRESS", "true")
+
+    @staticmethod
+    def _stub_is_shared(frontend, result):
+        frontend._rooms.is_shared = AsyncMock(return_value=result)
+        return frontend._rooms.is_shared
+
+    async def test_an_owner_only_dm_posts(self, frontend):
+        session_id = _seed_progress_route(frontend, "im")
+        stub = self._stub_is_shared(frontend, False)
+
+        await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_awaited_once()
+        stub.assert_awaited_once_with("C1")
+
+    async def test_a_group_dm_gets_no_progress(self, frontend, caplog):
+        session_id = _seed_progress_route(frontend, "mpim")
+        self._stub_is_shared(frontend, False)
+
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+        skipped = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.INFO and "progress: omitted" in r.getMessage()
+        ]
+        assert len(skipped) == 1
+        assert "C1" in skipped[0].getMessage()
+        assert "not a 1:1 DM" in skipped[0].getMessage()
+
+    async def test_a_public_channel_gets_no_progress(self, frontend):
+        session_id = _seed_progress_route(frontend, "channel")
+        self._stub_is_shared(frontend, False)
+
+        await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+
+    async def test_a_private_channel_gets_no_progress(self, frontend):
+        session_id = _seed_progress_route(frontend, "group")
+        self._stub_is_shared(frontend, False)
+
+        await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+
+    async def test_a_dm_a_non_owner_can_read_gets_no_progress(
+        self, frontend, caplog
+    ):
+        session_id = _seed_progress_route(frontend, "im")
+        self._stub_is_shared(frontend, True)
+
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+        skipped = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.INFO and "progress: omitted" in r.getMessage()
+        ]
+        assert len(skipped) == 1
+        assert "C1" in skipped[0].getMessage()
+        assert "readable by a non-owner" in skipped[0].getMessage()
+
+
+class TestSendProgressRealRooms:
+    """The progress gate on the REAL SlackRooms over a fake client, with no hold
+    names or patterns configured (ticket c1dc, Critic r1). The gate is the room's
+    membership, not the hold rules, so it is stricter than the final reply."""
+
+    OWNER = "UOWNER001"
+    COLLEAGUE = "UCOLL0001"
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, monkeypatch, operator_settings):
+        monkeypatch.setenv("COTF_INTERIM_PROGRESS", "true")
+        # No hold names or patterns: the case `_shared_room` waved through.
+        operator_settings.write_text("slack: {}\n")
+
+    def _room(self, frontend, *, members, owners):
+        frontend._pinned_owner_sender_ids = set(owners)
+        client = frontend._app.client
+        client.conversations_info = AsyncMock(
+            return_value={"channel": {"id": "C1", "is_im": True}}
+        )
+        client.conversations_members = AsyncMock(
+            return_value={"members": ["U_SELF", *members]}
+        )
+        client.users_info = AsyncMock(return_value={"user": {"is_bot": False}})
+        client.conversations_open = AsyncMock(
+            return_value={"channel": {"id": "D_OWNER"}}
+        )
+        assert frontend._rooms._client is client
+        return _seed_progress_route(frontend, "im", owner_only=False)
+
+    @staticmethod
+    def _omitted(caplog):
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.INFO and "progress: omitted" in r.getMessage()
+        ]
+
+    async def test_a_colleagues_dm_gets_no_progress_without_hold_rules(
+        self, frontend, caplog
+    ):
+        session_id = self._room(
+            frontend, members=[self.COLLEAGUE], owners=[self.OWNER]
+        )
+
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+        omitted = self._omitted(caplog)
+        assert len(omitted) == 1
+        assert "C1" in omitted[0]
+        assert "readable by a non-owner" in omitted[0]
+
+    async def test_a_colleagues_dm_on_a_tap_turn_gets_no_progress(self, frontend):
+        session_id = self._room(
+            frontend, members=[self.COLLEAGUE], owners=[self.OWNER]
+        )
+        frontend._in_flight[session_id] = ("C1", "10.0")
+        frontend._tap_turns[("C1", "10.0")] += 1
+
+        await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+
+    async def test_the_owners_own_dm_posts(self, frontend):
+        session_id = self._room(frontend, members=[self.OWNER], owners=[self.OWNER])
+
+        await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_awaited_once()
+
+    async def test_without_an_owner_list_nothing_posts(self, frontend, caplog):
+        """Fail closed: with no owner list every human is a non-owner."""
+        session_id = self._room(frontend, members=[self.OWNER], owners=[])
+
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await frontend.send_progress(session_id, "working")
+
+        frontend._app.client.chat_postMessage.assert_not_awaited()
+        assert any("readable by a non-owner" in m for m in self._omitted(caplog))
 
 
 class TestEndProgress:
