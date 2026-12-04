@@ -1196,6 +1196,17 @@ def _advance[K](positions: dict[K, str], key: K, event_ts: str) -> None:
         positions[key] = event_ts
 
 
+def _earlier(ts: str, floor: str | None) -> str:
+    """`ts`, or `floor` when that is given and older: where a read starts."""
+    if floor is None:
+        return ts
+    floor_time = _event_time(floor)
+    if floor_time is None:
+        return ts
+    ts_time = _event_time(ts)
+    return floor if ts_time is None or floor_time < ts_time else ts
+
+
 def _flatten_rich_elements(elements: list[dict]) -> str:
     """Flatten rich_text sub-elements into plain text."""
     parts: list[str] = []
@@ -1523,6 +1534,8 @@ class SlackFrontend(Frontend):
         # A `hello` that lands while a catch-up runs starts no second scan; it
         # sets this, and the running task scans once more when it is done.
         self._catchup_again = False
+        # When the latest catch-up scan began; a follow-up reads from no later.
+        self._catchup_started: str | None = None
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
         self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
@@ -3551,20 +3564,30 @@ class SlackFrontend(Frontend):
         Each scan's failure is logged where it happens and does not stop the
         next: a failed first scan still lets the follow-up run, and a hello
         that lands during a follow-up that then fails still gets its scan.
+
+        A follow-up reads from no later than where the previous scan began
+        (`floor`). The drop that hello reports happened after that, and a live
+        message that landed before the follow-up began may have moved a
+        position, or given an unseen DM one, past a message sent in the drop.
+        After a scan that raised, the earlier floor stays.
         """
+        self._catchup_started = None
         try:
             await self._on_hello(message, None)
         except Exception as exc:
             logger.error("catch-up failed: %s", exc, exc_info=exc)
+        floor = self._catchup_started
         while self._catchup_again:
             self._catchup_again = False
             logger.info(
                 "Socket Mode: reconnected during catch-up, running catch-up again"
             )
             try:
-                await self._catchup()
+                await self._catchup(floor=floor)
             except Exception as exc:
                 logger.error("catch-up failed: %s", exc, exc_info=exc)
+                continue
+            floor = self._catchup_started
 
     async def _on_hello(self, event, say):
         if not self._connected_once:
@@ -4181,7 +4204,7 @@ class SlackFrontend(Frontend):
                 message=_message_ref(channel, ts),
             )
 
-    async def _catchup(self) -> None:
+    async def _catchup(self, *, floor: str | None = None) -> None:
         """Retry failed events, then fetch what active conversations missed.
 
         Channels are read with `conversations.history`, threads with
@@ -4206,13 +4229,24 @@ class SlackFrontend(Frontend):
         Every read stops at `scan_start`. A message sent after it arrives live,
         so reading it as well forwarded it twice; a connection that drops after
         it sends a new `hello`, and the scan that follows reads from there.
+
+        `floor`, given for a follow-up scan, is where the previous scan began:
+        every position and every unseen-DM floor is read from no later than
+        it, since a live message that landed between the two scans can have
+        moved a position past a message sent in the drop. What that reads a
+        second time is not acted on twice: a turn's message is in the
+        processed-event ledger, a forwarded one in the forwarded set.
         """
         # Everything the scan reads from is taken before its first await (290f
         # r1). A live event that lands meanwhile moves a position, or the
         # newest position, past a message the outage missed.
         scan_start = f"{time.time():.6f}"
+        self._catchup_started = scan_start
         cutoff = float(scan_start) - DEFAULT_MAX_AGE_SECONDS
-        targets = self._catchup_targets()
+        targets = [
+            (channel, thread_ts, _earlier(last_ts, floor))
+            for channel, thread_ts, last_ts in self._catchup_targets()
+        ]
         known = {channel for channel, thread_ts, _ in targets if not thread_ts}
         held_threads = {
             (channel, thread_ts) for channel, thread_ts, _ in targets if thread_ts
@@ -4240,10 +4274,10 @@ class SlackFrontend(Frontend):
             unseen, listed = await self._unseen_dm_targets(known)
             unseen_targets = []
             for channel in unseen:
-                floor = marker.floor(channel) or scan_start
-                if float(floor) < cutoff:
-                    floor = f"{cutoff:.6f}"
-                unseen_targets.append((channel, "", floor))
+                read_from = _earlier(marker.floor(channel) or scan_start, floor)
+                if float(read_from) < cutoff:
+                    read_from = f"{cutoff:.6f}"
+                unseen_targets.append((channel, "", read_from))
             if unseen_targets:
                 logger.info(
                     "catch-up: %d DM(s) with no position, read from the unseen-DM marker",
