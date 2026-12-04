@@ -4260,7 +4260,14 @@ class SlackFrontend(Frontend):
         read-through's shared value (`through`) moves only when the whole scan
         read every DM, DM thread and listed DM whole, with no cap and no
         failure; otherwise each one read whole, or read without a gap up to
-        where the cap or a failure cut it, moves its own value.
+        where the cap or a failure cut it, moves its own value, and a DM
+        thread not read whole keeps where its read began as its own value. A
+        DM thread with its own value is read whether or not it still holds a
+        position: the DM is read from past the thread's root, so once the
+        position is evicted nothing else would read its replies.
+
+        When the read-through's file is there but unreadable, its first value
+        is the start of the 24 h window, not the newest position.
 
         In a DM or group DM, the replies under each top-level message read are
         read too (`_ingest_dm`): history never returns them. A reply under a
@@ -4299,7 +4306,10 @@ class SlackFrontend(Frontend):
             # does not replay a day of DMs), and the next scan reads from now.
             # A DM position older than that keeps its own value: nothing says
             # it was read through the newest position.
-            fallback = self._unseen_floor()
+            # A file that is there but unreadable lost a `through` that may
+            # lie before a span no pass read; the newest position may since
+            # have moved past it, so the whole window is read instead.
+            fallback = f"{cutoff:.6f}" if marker.unreadable else self._unseen_floor()
             read_unseen = fallback is not None
             seed = fallback if fallback is not None else scan_start
             held = {
@@ -4320,6 +4330,14 @@ class SlackFrontend(Frontend):
             else:
                 read_from = _earlier(last_ts, floor)
             targets.append((channel, thread_ts, clamp(read_from)))
+        # A DM thread whose read a scan cut short keeps its own read-through
+        # value (`DmReadThrough.hold`). Its position may since have been
+        # evicted, and the DM itself is read from past the thread's root, so
+        # that value is the only thing left that names it.
+        held_keys = {(channel, thread_ts) for channel, thread_ts, _ in positions}
+        for channel, thread_ts, own in marker.threads():
+            if (channel, thread_ts) not in held_keys:
+                targets.append((channel, thread_ts, clamp(own)))
         known = {channel for channel, thread_ts, _ in targets if not thread_ts}
         held_threads = {
             (channel, thread_ts) for channel, thread_ts, _ in targets if thread_ts
@@ -4370,6 +4388,17 @@ class SlackFrontend(Frontend):
         ):
             marker.complete(scan_start)
             return
+        # A DM thread this scan did not read whole keeps where its read began,
+        # so it is read again from there even after its position is evicted.
+        marker.hold(
+            [
+                (channel, thread_ts, start)
+                for channel, thread_ts, start in targets
+                if thread_ts
+                and self._may_be_dm(channel)
+                and (channel, thread_ts) not in known_whole
+            ]
+        )
         marker.mark([read for read in reads if self._may_be_dm(read[0])])
 
     def _may_be_dm(self, channel: str) -> bool:
