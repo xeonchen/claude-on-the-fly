@@ -182,8 +182,14 @@ replay it.
    drops older positions from memory, plus the bot's DMs that hold no channel
    position, read first. Every target is snapshotted before the scan's first await,
    and no read starts more than 24 hours back.
-2. One scan ingests at most `slack_watermarks.MAX_CATCHUP_MESSAGES` (500). That is half
-   the processed-event ledger, so a scan cannot push out the ids that dedupe it.
+2. One scan ingests at most `slack_watermarks.MAX_CATCHUP_MESSAGES` (500), half the
+   processed-event ledger's capacity. That bounds one scan, but no longer what dedupes
+   a re-read: a DM is read again from its read-through (item 11), which can lie up to
+   24 hours back, live messages since included. The processed-event ledger and the
+   forwarded set must therefore hold every message acted on in that re-read window,
+   up to 24 hours of traffic, not just one scan's; an id that has rolled out of either
+   is acted on again when re-read. Check the deployment's span against that window
+   rather than relying on the 500/1,000 ratio.
 3. A channel or thread stops paging once it holds more than the remaining budget.
 4. With only `oldest` set, Slack gives the oldest page first for both history and
    replies (checked live; history lists each page newest first). Stopping early
@@ -223,8 +229,13 @@ replay it.
     moves to `scan_start` only when the scan read every DM, DM thread and listed DM
     whole, with no cap and no failure. Otherwise each one read whole moves its own
     value to `scan_start`, and each one cut short to the last message of the unbroken
-    run it read (in a DM, the last top-level message whose replies were all read). The
-    cost: every DM is re-read from there, live messages since included. What it reads
+    run it read (in a DM, the last top-level message whose replies were all read). A
+    DM thread the scan did not read whole also keeps where its read began, and every DM
+    thread holding its own value is a target whether or not it still holds a position:
+    the DM is read from past the thread's root, so once the thread's position is
+    evicted nothing else would read its replies. A read-through file that is there but
+    unreadable seeds `through` from the start of the 24-hour window, not the newest
+    position. The cost: every DM is re-read from there, live messages since included. What it reads
     twice is not acted on twice, within the processed-event ledger's 1,000 ids and the
     forwarded set's 1,000 (item 9). A message the reply limit gated is never marked
     processed, so it is recorded in `state/slack.gated.json` (the last 1,000) and
