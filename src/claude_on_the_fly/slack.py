@@ -110,7 +110,8 @@ DEFAULT_REPLY_LIMIT_NOTICE_SECONDS = 0.0
 # and this bounds what one sender can pin on a thread by typing past the gate.
 # Past the cap that sender's own oldest gated message is dropped and never runs;
 # per sender, so a looping bot cannot push anyone else's out (ticket 1db4). Not
-# an operator setting: a card that replays fifty turns is not a resume. The
+# an operator setting: fifty turns from one sender is not a resume, though one
+# card replays up to fifty for each sender in the thread. The
 # mention notice's replay backlog, already kept per person, uses the same cap.
 GATED_MSG_BACKLOG_MAX = 50
 # Ceiling on the debounce above, timed from the first gated message. Somebody
@@ -811,6 +812,18 @@ JOB_LIST_LIMIT = 10
 # Cap on remembered tapped suggestion menus. A tap usually retires the menu, so
 # the spent set only grows on marks that failed; the cap bounds it regardless.
 SUGGESTION_SPENT_CAP = 500
+# Why a tap turn's reply was held out of a shared room, as `shared_room.held_notice`
+# names it to the owner: "matched <this>".
+TAP_HOLD_REASON = "a turn started by a suggestion-button tap"
+# The one line a presser sees, only them, for a press that dispatched nothing.
+PRESS_NOT_COUNTED = {
+    "duplicate": "This press was not counted: it repeats an earlier press.",
+    # Unlike a duplicate, this press did reach the agent: only its record is
+    # in doubt (a failed fsync can leave the bytes written).
+    "ledger-write-failed": (
+        "This press was passed on, but it may not have been recorded."
+    ),
+}
 # Prompt characters per listed row. Long enough to recognise the job you asked
 # for, short enough that ten of them stay one screen.
 JOB_LIST_PROMPT_CHARS = 80
@@ -3699,7 +3712,7 @@ class SlackFrontend(Frontend):
             "slack %s/%s: reply count reset via continue button", channel, thread_ts
         )
         if gated:
-            await self._replay_gated(channel, gated)
+            await self._replay_gated(session_id, channel, gated)
         # Last, and never fatal: the thread is resumed by this point, and a card
         # that will not go away must not take that back.
         await self._delete_ephemeral(body.get("response_url", ""))
@@ -3750,11 +3763,10 @@ class SlackFrontend(Frontend):
             # typing untagged is often at the limit already, which makes that
             # the common case rather than the corner.
             #
-            # `_replay_gated` resets the same budget by prefixing every replay
-            # with `$continue`, and that prefix is not usable here: its branch
-            # also empties `_gated_msgs`, so borrowing it would make a tap on
-            # this card silently discard the tagged messages the reply card was
-            # still holding.
+            # `_replay_gated` resets the budget the same way. A `$continue`
+            # prefix would not do: its branch also empties `_gated_msgs`, so a
+            # tap on this card would silently discard the tagged messages the
+            # reply card was still holding.
             self._reply_counts[session_id] = 0
             replay = dict(event)
             replay["text"] = f"{mention} {event.get('text') or ''}".strip()
@@ -3775,7 +3787,9 @@ class SlackFrontend(Frontend):
             )
         await self._delete_ephemeral(body.get("response_url", ""))
 
-    async def _replay_gated(self, channel: str, events: list[dict]) -> None:
+    async def _replay_gated(
+        self, session_id: int, channel: str, events: list[dict]
+    ) -> None:
         """Run the messages the gate dropped, as if they had been sent again.
 
         Oldest first, so the backlog reaches the agent in the order it was typed.
@@ -3806,15 +3820,8 @@ class SlackFrontend(Frontend):
             if saved_channel and saved_channel != channel:
                 logger.warning("continue: saved event channel changed, dropping")
                 continue
+            self._reply_counts[session_id] = 0
             replay = dict(event)
-            replay[_TYPED_TEXT_KEY] = event.get(
-                _TYPED_TEXT_KEY, event.get("text") or ""
-            )
-            if event.get("bot_id") or event.get("bot_profile"):
-                thread_ts = event.get("thread_ts") or ts
-                self._reply_counts[_session_key(channel, thread_ts)] = 0
-            else:
-                replay["text"] = f"{CONTINUE_COMMAND} {event.get('text') or ''}".strip()
             await self._ingest_event(replay, original_event=event, replayed=True)
             # `_ingest_event` returns nothing whether it ran the message or
             # dropped it, and every drop logs at debug. The ts is marked
@@ -7093,7 +7100,9 @@ class SlackFrontend(Frontend):
         suppressed_queue = self._pending_reply_suppressed.get(chat_id)
         suppress_reply = ref_silenced
         if suppressed_queue is not None and index < len(suppressed_queue):
-            suppress_reply = suppressed_queue[index]
+            # Either mark withholds, as in `route_for`: fail closed when the
+            # two disagree (ticket 1db4, Critic r1 LOW-3).
+            suppress_reply = ref_silenced or suppressed_queue[index]
             del suppressed_queue[index]
         if suppressed_queue is not None and not suppressed_queue:
             self._pending_reply_suppressed.pop(chat_id, None)
