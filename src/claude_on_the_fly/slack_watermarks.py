@@ -242,11 +242,14 @@ class DmReadThrough:
     and no cap. `dms` holds a DM's (or a DM thread's) own value where it
     differs, and it wins over `through`: a span one scan read whole while
     another DM's read stopped short (later than `through`), the oldest message
-    a short read had read through, or, when `through` was first set, a DM
-    position older than it (earlier than `through`). A finished pass clears
-    `dms`, so it holds at most one entry per DM and DM thread the bot holds a
-    position for or is in, and only between a pass that stopped short and the
-    next one that finishes.
+    a short read had read through, when `through` was first set, a DM
+    position older than it (earlier than `through`), or, for a DM thread
+    whose read the scan cut short, where that read began (`hold`). A DM
+    thread with an own value is read by catch-up whether or not it still
+    holds a position (`threads`). A finished pass clears `dms`, so it holds
+    at most one entry per DM and DM thread the bot held a position for or is
+    in, and only between a pass that stopped short and the next one that
+    finishes.
 
     The file name (`slack.unseen_dms.json`) is from when this held the floor
     for DMs with no position only; the keys `through` and `dms` are as then.
@@ -258,6 +261,7 @@ class DmReadThrough:
         self._path = path
         self._through: str | None = None
         self._dms: dict[str, str] = {}
+        self._unreadable = False
         self._load()
 
     def _load(self) -> None:
@@ -269,9 +273,11 @@ class DmReadThrough:
             logger.warning(
                 "slack DM read-through: ignoring unreadable %s: %s", self._path, exc
             )
+            self._unreadable = True
             return
         if not isinstance(raw, dict):
             logger.warning("slack DM read-through: ignoring malformed %s", self._path)
+            self._unreadable = True
             return
         through = raw.get("through")
         if isinstance(through, str) and _event_time(through) is not None:
@@ -291,6 +297,44 @@ class DmReadThrough:
     def through(self) -> str | None:
         """Where every DM was last read through, or None before any scan."""
         return self._through
+
+    @property
+    def unreadable(self) -> bool:
+        """The file was there but could not be read. Its `through` is lost, so
+        the first value must not come from the newest position, which a live
+        message may have moved past a span no pass read."""
+        return self._unreadable
+
+    def threads(self) -> list[tuple[str, str, str]]:
+        """Every DM thread holding its own value, as (channel, thread_ts, ts).
+
+        Catch-up reads each of these whether or not it still holds a position:
+        a position can be evicted before a restart, and the thread's own value
+        is then the only thing left that says its read stopped short.
+        """
+        rows: list[tuple[str, str, str]] = []
+        for key, ts in self._dms.items():
+            channel, _, thread_ts = key.partition("/")
+            if thread_ts:
+                rows.append((channel, thread_ts, ts))
+        return rows
+
+    def hold(self, starts: list[tuple[str, str, str]]) -> None:
+        """DM threads whose read the scan cut short, as (channel, thread_ts,
+        where the read began). One with no own value gets that start as its
+        own, so it stays a catch-up target (`threads`) after its position is
+        gone; one that has an own value keeps it."""
+        changed = False
+        for channel, thread_ts, ts in starts:
+            if not channel or not thread_ts or _event_time(ts) is None:
+                continue
+            key = _dm_key(channel, thread_ts)
+            if key in self._dms:
+                continue
+            self._dms[key] = ts
+            changed = True
+        if changed:
+            self._save()
 
     def floor(self, channel: str, thread_ts: str = "") -> str | None:
         """Where this DM (or DM thread) was read through: its own value when it

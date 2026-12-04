@@ -1639,3 +1639,97 @@ class TestGatedMessageNotRunByARead:
 
         assert gated == []
         fe._on_message.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# A DM thread the scan cut short, then evicted (review round 4, MED-2)
+# ---------------------------------------------------------------------------
+
+
+class TestDmThreadCutShortThenEvicted:
+    """A DM thread with its own position is left to that position when the
+    DM is read (`_ingest_dm`). When the scan read the DM whole but the
+    thread's own read failed, or the cap stopped the scan before it, and the
+    thread's position was then evicted before a restart, the DM was read from
+    past the thread's root, so the reply was never fetched. The thread now
+    keeps its own read-through value, and that value makes it a catch-up
+    target with or without a position."""
+
+    @pytest.mark.parametrize("short", ["fetch", "cap"])
+    async def test_reply_sent_while_down_is_read_after_the_restart(
+        self, fe, forwarded, monkeypatch, short
+    ):
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": BUSY_DM, "is_im": True}]
+        _wire(fe, fake)
+        root = fake.post(KNOWN_DM, "the root", STRANGER, ts=_ts(700))
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._record_watermark(KNOWN_DM, _ts(650), "im", thread_ts=root["ts"])
+        await _hello(fe)  # a pass that reads every DM whole
+        assert forwarded == []
+
+        fake.post(
+            KNOWN_DM,
+            "reply while down",
+            STRANGER,
+            thread_ts=root["ts"],
+            parent_user_id=STRANGER,
+        )
+        busy: list[str] = []
+        if short == "fetch":
+            fake.fail_once.add((KNOWN_DM, root["ts"]))
+        else:
+            busy = [fake.post(BUSY_DM, f"busy {i}", STRANGER)["text"] for i in range(3)]
+            monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        await _hello(fe)  # the thread's own read fails, or is never reached
+        assert "reply while down" not in _texts(forwarded)
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 500)
+
+        _evict_every_position()
+        restarted = _restart(fake)
+        await _hello(restarted)
+
+        assert sorted(_texts(forwarded)) == sorted(["reply while down", *busy])
+
+        # A finished pass read the thread whole, so it lets go of it.
+        await _hello(restarted)
+        assert sorted(_texts(forwarded)) == sorted(["reply while down", *busy])
+        assert restarted._dm_read_through.threads() == []
+
+
+# ---------------------------------------------------------------------------
+# An unreadable read-through file (review round 4, LOW-4)
+# ---------------------------------------------------------------------------
+
+
+class TestUnreadableReadThrough:
+    """A read-through file that is there but cannot be read was taken as
+    absent and seeded again from the newest position, which a live message
+    may have moved past a span no pass read. It is now seeded from the 24 h
+    window instead, and the warning stays."""
+
+    @pytest.mark.parametrize("body", ["{not json", "[1, 2]"])
+    async def test_outage_message_still_forwarded_once(
+        self, fe, forwarded, caplog, body
+    ):
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        await _hello(fe)  # a pass that reads every DM whole
+
+        fake.post(KNOWN_DM, "sent while down", STRANGER)
+        fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)  # a short read
+        assert forwarded == []
+        live = await _live(fe, fake, KNOWN_DM, "sent live", STRANGER)
+        assert fe._active_channels[KNOWN_DM] == live["ts"]
+
+        path = slack_mod.DATA_DIR / "state" / "slack.unseen_dms.json"
+        assert path.exists()
+        path.write_text(body, encoding="utf-8")
+        with caplog.at_level(logging.WARNING):
+            await _hello(_restart(fake))
+
+        assert any("read-through" in r.getMessage() for r in caplog.records)
+        _assert_once_each(fe, forwarded, STRANGER, "sent while down", "sent live")
