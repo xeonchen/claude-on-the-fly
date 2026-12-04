@@ -3409,6 +3409,15 @@ class SlackFrontend(Frontend):
                 return
             if not ours:
                 return
+        # A position for catch-up, whoever sent it. A sender the allowlist
+        # skips returns before the turn path records one, so without this a
+        # later outage in this conversation or thread was never read back and
+        # its messages never forwarded (ticket 290f). It admits nobody: a
+        # replayed message meets the sender filters again. A top-level message
+        # moves the channel only; the bridge opened no thread under it.
+        self._record_watermark(
+            channel, event.get("ts", ""), channel_type, event.get("thread_ts") or ""
+        )
         payload = direct_forward.message_payload(
             event,
             reason=reason,
@@ -4076,8 +4085,12 @@ class SlackFrontend(Frontend):
         the processed-event ledger. Every message read moves its position,
         whatever became of it, so the next scan continues past the cap.
         """
+        # Before any await: a live event that lands during the scan moves the
+        # newest position past a DM message the outage missed.
+        unseen_floor = self._unseen_floor()
         await self._replay_failed_events()
         targets = self._catchup_targets()
+        targets += await self._unseen_dm_targets(unseen_floor)
         budget = MAX_CATCHUP_MESSAGES
         for index, (channel, thread_ts, last_ts) in enumerate(targets):
             messages = await self._fetch_missed(channel, thread_ts, last_ts, budget)
@@ -4118,6 +4131,94 @@ class SlackFrontend(Frontend):
                 continue
             targets.append((key[0], key[1], last_ts))
         return targets
+
+    async def _unseen_dm_targets(self, floor: str | None) -> list[tuple[str, str, str]]:
+        """DMs and group DMs of the bot that hold no channel position.
+
+        A conversation gets a position only once the bridge has seen a message
+        in it. A colleague who opens a DM with the bot while the bridge is down
+        has none, so `_catchup_targets` never names it and the message is never
+        read, not even by the direct forward (ticket 290f). Each such DM is read
+        from `_unseen_floor`.
+
+        DMs only. Reading every channel the bot is in on each reconnect is a
+        Slack call per channel, most of them for chatter; a mention in a room
+        the bridge never recorded stays unread, as before.
+        """
+        if floor is None:
+            return []
+        known = set(self._active_channels)
+        targets: list[tuple[str, str, str]] = []
+        cursor = ""
+        while True:
+            page = {"cursor": cursor} if cursor else {}
+            try:
+                resp = await self._app.client.users_conversations(
+                    types="im,mpim",
+                    exclude_archived=True,
+                    limit=CATCHUP_PAGE_SIZE,
+                    **page,
+                )
+                rows = list(resp.get("channels") or [])
+                cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
+            except Exception as exc:
+                # The positions already held are still read; a page listed
+                # before the failure is too.
+                logger.warning("catch-up: could not list the bot's DMs: %s", exc)
+                break
+            for conversation in rows:
+                if not isinstance(conversation, dict):
+                    continue
+                channel = conversation.get("id")
+                if not isinstance(channel, str) or not channel or channel in known:
+                    continue
+                known.add(channel)
+                # History messages carry no channel_type, and the direct
+                # forward needs it to know a DM is addressed to the bot.
+                self._channel_types.setdefault(
+                    channel, "mpim" if conversation.get("is_mpim") else "im"
+                )
+                targets.append((channel, "", floor))
+            if not cursor:
+                break
+        if targets:
+            logger.info(
+                "catch-up: %d DM(s) with no position, read from %s",
+                len(targets),
+                floor,
+            )
+        return targets
+
+    def _unseen_floor(self) -> str | None:
+        """Where a DM with no position is read from, or None to read none.
+
+        The newest position on record: a message addressed to the bot that the
+        bridge saw live recorded a position at least that new (the direct
+        forward records one for every message it hands over), so nothing older
+        than it is missing. Never older than the restore window, the same 24 h
+        every position is held to. With nothing on record there is no sign of
+        when the bridge was last up, and a fresh install must not replay a day
+        of every DM, so none is read.
+        """
+        candidates = [
+            *self._active_channels.values(),
+            *self._active_threads.values(),
+        ]
+        on_disk = self._watermarks.newest()
+        if on_disk is not None:
+            candidates.append(on_disk)
+        newest: str | None = None
+        newest_time = 0.0
+        for ts in candidates:
+            ts_time = _event_time(ts)
+            if ts_time is not None and ts_time > newest_time:
+                newest, newest_time = ts, ts_time
+        if newest is None:
+            return None
+        cutoff = time.time() - DEFAULT_MAX_AGE_SECONDS
+        if newest_time < cutoff:
+            return f"{cutoff:.6f}"
+        return newest
 
     async def _fetch_missed(
         self, channel: str, thread_ts: str, last_ts: str, budget: int

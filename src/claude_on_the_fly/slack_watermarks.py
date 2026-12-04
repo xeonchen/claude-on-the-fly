@@ -148,6 +148,20 @@ class SlackWatermarks:
             self._entries.popitem(last=False)
         self._save()
 
+    def newest(self) -> str | None:
+        """The latest timestamp on record, whatever its age, or None when empty.
+
+        Catch-up reads a DM it holds no position for from here: what came
+        before it reached the bridge live.
+        """
+        newest: str | None = None
+        newest_time = 0.0
+        for entry in self._entries.values():
+            entry_time = _event_time(entry.ts)
+            if entry_time is not None and entry_time > newest_time:
+                newest, newest_time = entry.ts, entry_time
+        return newest
+
     def recent(
         self,
         *,
