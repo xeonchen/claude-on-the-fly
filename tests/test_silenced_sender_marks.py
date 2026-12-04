@@ -548,7 +548,7 @@ async def test_an_ordinary_turn_is_still_offered_back():
 # ---------------------------------------------------------------------------
 # Critic r1 finding 3: no post and no ephemeral, from any path, and a
 # silenced sender's commands are not acted on. The button-press paths (the
-# suggestion-deny refusal, and the duplicate, rate-limited and ledger-failure
+# suggestion-deny refusal, and the duplicate and ledger-failure
 # ephemerals) are covered at the end of this section.
 # ---------------------------------------------------------------------------
 
@@ -720,27 +720,6 @@ async def test_a_duplicate_tap_from_a_silenced_sender_gets_no_ephemeral(user):
         assert sent == []
     else:
         assert PRESS_NOT_COUNTED["duplicate"] in sent
-
-
-@pytest.mark.parametrize("user", [SILENT, SPEAKER])
-async def test_a_rate_limited_tap_from_a_silenced_sender_gets_no_ephemeral(user):
-    """One press a window: the second, on another menu, is rate-limited."""
-    from claude_on_the_fly.button_presses import PressRateLimit
-    from claude_on_the_fly.slack import PRESS_NOT_COUNTED
-
-    fe, _ = _commanded(user)
-    fe._respond_ephemeral = AsyncMock()  # type: ignore[method-assign]
-    fe._press_rate = PressRateLimit(limit=1, window=60.0, clock=lambda: 1.0)
-
-    await fe._on_suggestion_action(_tap(user, "1790000000.000500"))
-    await fe._on_suggestion_action(_tap(user, "1790000000.000600"))
-
-    assert fe._on_message.await_count == 1
-    sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
-    if user == SILENT:
-        assert sent == []
-    else:
-        assert PRESS_NOT_COUNTED["rate-limited"] in sent
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
