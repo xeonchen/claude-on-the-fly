@@ -185,6 +185,25 @@ replay it.
    the `hello` app id, or, under a bot token, `user == _user_id`. The ledger and
    `_our_sent_timestamps` roll over, and the worker's job results never enter this
    process's ledger. Live delivery keeps Bolt's own self-event filter.
+7. In a DM or group DM, each top-level message read whose replies are newer than the
+   read floor has its replies read too (`_ingest_dm`), inside the same budget, unless
+   the scan reads that thread from its own position. History never returns replies,
+   so a thread with no position was otherwise never read. The thread gets a position
+   at its root first, so a reply the cap or a failure leaves is read next time.
+8. Every read stops at the moment the scan began (`scan_start`). A message sent after
+   it arrives live; the bound is applied to what comes back, not sent as Slack's
+   `latest`, whose page order was not checked.
+9. A message handed to the direct forward is recorded in `state/slack.forwarded.json`
+   (the last 1,000, surviving a restart) and not handed over again. A skipped sender's
+   message never enters the processed-event ledger, and some spans are read twice by
+   design, so without this set a re-read forwarded it twice.
+10. A `hello` while a scan runs starts no second scan; `_run_hello` scans once more when
+    the running one ends. That follow-up reads every position, and every unseen-DM
+    floor, from no later than where the previous scan began: the drop came after that,
+    and a live message before the follow-up began can have moved a position, or given
+    an unseen DM one, past a message sent in the drop. What it reads twice is not acted
+    on twice: a turn's message is in the processed-event ledger, a forward in the set
+    above. After a scan that raised, the follow-up keeps the earlier floor.
 
 **The processed mark is the line between retry and no retry.** The message path marks
 `ts` processed just before `self._on_message`, after the turn text is built. The

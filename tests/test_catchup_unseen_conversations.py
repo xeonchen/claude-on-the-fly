@@ -1271,6 +1271,98 @@ class TestForwardedOnce:
 
 
 # ---------------------------------------------------------------------------
+# A follow-up scan reads from where the previous scan began (review round 3)
+# ---------------------------------------------------------------------------
+
+
+class TestFollowUpFloor:
+    """A hello lands while a scan runs: the connection dropped mid-scan, and a
+    message sent in that drop is not delivered live. Before the follow-up scan
+    begins, a live message in the same DM moves (or, in a DM with no
+    position, creates) that DM's position past the dropped message. The
+    follow-up still reads the dropped message, once, and starts no turn
+    twice."""
+
+    @pytest.mark.parametrize(
+        ("dm", "sender"),
+        [
+            (KNOWN_DM, STRANGER),  # the forward moves the position
+            (KNOWN_DM, ALLOWED),  # the turn path moves the position
+            (NEW_DM, STRANGER),  # the forward gives the DM its first position
+        ],
+    )
+    async def test_dropped_message_read_once_despite_a_live_one(
+        self, fe, forwarded, dm, sender
+    ):
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        real_history = fake.history
+        dropped_once: list[bool] = []
+
+        async def history(*, channel: str, **kwargs) -> dict:
+            answer = await real_history(channel=channel, **kwargs)
+            if channel == dm and not dropped_once:
+                dropped_once.append(True)
+                # The connection drops after this read: a message sent now is
+                # never delivered live, and the new connection says hello.
+                fake.post(dm, "sent in the drop", sender)
+                await fe._on_socket_message(None, {"type": "hello"}, "")
+                # Back up, a live message in the same DM arrives before the
+                # follow-up scan begins.
+                live = fake.post(dm, "sent live", sender)
+                await fe._ingest_event({**live, "channel": dm, "channel_type": "im"})
+                await _drain(fe)
+            return answer
+
+        fake.history = history
+        _wire(fe, fake)
+
+        await fe._on_socket_message(None, {"type": "hello"}, "")
+        await _await_hellos(fe)
+
+        assert dropped_once == [True]
+        assert sorted(_texts(forwarded)) == ["sent in the drop", "sent live"]
+        turns = [call.args[1] for call in fe._on_message.await_args_list]
+        if sender == ALLOWED:
+            assert len(turns) == 2
+            assert sum("sent in the drop" in text for text in turns) == 1
+            assert sum("sent live" in text for text in turns) == 1
+        else:
+            assert turns == []
+
+    @pytest.mark.parametrize("second_fails", [False, True])
+    async def test_each_follow_up_floor(self, fe, second_fails):
+        """Each follow-up reads from where the scan before it began; after a
+        follow-up that raised, from the floor that one was given."""
+        starts = iter(["100.000001", "200.000002", "300.000003"])
+        floors: list[str | None] = []
+
+        async def first_scan(_message, _say) -> None:
+            fe._catchup_started = next(starts)
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+
+        async def follow_up(*, floor: str | None = None) -> None:
+            floors.append(floor)
+            fe._catchup_started = next(starts)
+            if len(floors) == 1:
+                await fe._on_socket_message(None, {"type": "hello"}, "")
+                if second_fails:
+                    raise RuntimeError("follow-up failed")
+
+        with (
+            patch.object(fe, "_on_hello", first_scan),
+            patch.object(fe, "_catchup", follow_up),
+        ):
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            await fe._hello_task
+
+        expected_second = "100.000001" if second_fails else "200.000002"
+        assert floors == ["100.000001", expected_second]
+
+
+# ---------------------------------------------------------------------------
 # A failed scan and a failed follow-up are both logged (review round 2, LOW-1)
 # ---------------------------------------------------------------------------
 
@@ -1283,7 +1375,7 @@ class TestRunHelloErrors:
             await fe._on_socket_message(None, {"type": "hello"}, "")
             raise RuntimeError("first scan failed")
 
-        async def follow_up() -> None:
+        async def follow_up(**_kwargs) -> None:
             scans.append("scan")
             if len(scans) == 1:
                 await fe._on_socket_message(None, {"type": "hello"}, "")
