@@ -146,13 +146,21 @@ producer: emit `Job`s and let the worker run them. Ask before making it a
 ## Slack catch-up
 
 `SlackFrontend._catchup` runs on every Socket Mode `hello`, the first one after a
-start included. It has three inputs:
+start included. It has five inputs:
 
 | Input | Source | Read with |
 |---|---|---|
 | Failed events | `slack_failed_events.py`, `state/slack.failed_events.json` | Replayed through `_ingest_event`, oldest first |
 | Channel positions | `_active_channels`, restored from `state/slack.watermarks.json` | `conversations.history` |
 | Thread positions | `_active_threads`, same file, entries with a `thread_ts` | `conversations.replies`, root skipped |
+| The bot's DMs and group DMs | `users.conversations` (`types=im,mpim`), every scan | `conversations.history` for each one with no channel position |
+| DM read-through | `slack_watermarks.DmReadThrough`, `state/slack.unseen_dms.json` | Where each DM, group DM and DM thread is read from, with its position |
+
+A DM or group DM (or a conversation whose type is not known yet) is read from the
+earlier of its position and its read-through; a room from its position alone. The
+read-through's shared value (`through`) seeds from the newest position the first
+time (a DM position older than that keeps its own value), and with no position on
+record no DM is read that scan.
 
 `_on_socket_message` is a Socket Mode client message listener, because Bolt never
 dispatches the `hello` frame to `app.event`. It stores `connection_info.app_id` and
@@ -170,21 +178,69 @@ message moves its position but stays unprocessed, so the Continue button can sti
 replay it.
 
 **One scan.**
-1. Catch-up builds its targets only from positions inside the 24-hour restore window.
-   It drops older positions from memory.
-2. One scan ingests at most `slack_watermarks.MAX_CATCHUP_MESSAGES` (500). That is half
-   the processed-event ledger, so a scan cannot push out the ids that dedupe it.
+1. Catch-up builds its targets from positions inside the 24-hour restore window, and
+   drops older positions from memory, plus the bot's DMs that hold no channel
+   position, read first. Every target is snapshotted before the scan's first await,
+   and no read starts more than 24 hours back.
+2. One scan ingests at most `slack_watermarks.MAX_CATCHUP_MESSAGES` (500), half the
+   processed-event ledger's capacity. That bounds one scan, but no longer what dedupes
+   a re-read: a DM is read again from its read-through (item 11), which can lie up to
+   24 hours back, live messages since included. The processed-event ledger and the
+   forwarded set must therefore hold every message acted on in that re-read window,
+   up to 24 hours of traffic, not just one scan's; an id that has rolled out of either
+   is acted on again when re-read. Check the deployment's span against that window
+   rather than relying on the 500/1,000 ratio.
 3. A channel or thread stops paging once it holds more than the remaining budget.
 4. With only `oldest` set, Slack gives the oldest page first for both history and
    replies (checked live; history lists each page newest first). Stopping early
    therefore keeps the oldest messages, and the position never passes an unread one.
 5. Catch-up moves the position of the channel or thread it reads past every message
-   it reads: one that ran, was skipped, was gated, or raised. The next scan therefore
-   continues past the cap instead of re-reading the same skipped messages.
+   it reads: one that ran, was skipped, was gated, or raised. For a room, the next
+   scan therefore continues past the cap instead of re-reading the same skipped
+   messages; a DM continues from its read-through (item 11).
 6. Catch-up alone skips a post by this app: an `app_id` or `bot_profile.app_id` equal to
    the `hello` app id, or, under a bot token, `user == _user_id`. The ledger and
    `_our_sent_timestamps` roll over, and the worker's job results never enter this
    process's ledger. Live delivery keeps Bolt's own self-event filter.
+7. In a DM or group DM, each top-level message read whose replies are newer than
+   where the DM is read from has its replies read too (`_ingest_dm`), inside the same
+   budget, unless the scan reads that thread from its own position. History never
+   returns replies. The thread gets a position at its root first, so a reply the cap
+   or a failure leaves is read next time. Known limit: a reply in a DM thread with no
+   thread position, under a root older than where the DM is read from, is not read.
+8. Every read stops at the moment the scan began (`scan_start`). A message sent after
+   it arrives live; the bound is applied to what comes back, not sent as Slack's
+   `latest`, whose page order was not checked.
+9. A message handed to the direct forward is recorded in `state/slack.forwarded.json`
+   (the last 1,000, surviving a restart) and not handed over again. A skipped sender's
+   message never enters the processed-event ledger, and some spans are read twice by
+   design, so without this set a re-read forwarded it twice.
+10. A `hello` while a scan runs starts no second scan; `_run_hello` scans once more when
+    the running one ends. That follow-up reads every room position from no later than
+    where the previous scan began: the drop came after that, and a live message before
+    the follow-up began can have moved a position past a message sent in the drop.
+    After a scan that raised, the follow-up keeps the earlier floor. DMs do not need
+    this floor (item 11).
+11. A position means "seen up to here", and a live message moves it. For DMs, group
+    DMs and the threads in them, that is not enough: after a scan whose read of a DM
+    did not happen (fetch failure, listing failure, cap) and a live message in that DM,
+    the next scan read from the live message and the outage message was never read.
+    So each also has a read-through, which only catch-up moves. Its shared `through`
+    moves to `scan_start` only when the scan read every DM, DM thread and listed DM
+    whole, with no cap and no failure. Otherwise each one read whole moves its own
+    value to `scan_start`, and each one cut short to the last message of the unbroken
+    run it read (in a DM, the last top-level message whose replies were all read). A
+    DM thread the scan did not read whole also keeps where its read began, and every DM
+    thread holding its own value is a target whether or not it still holds a position:
+    the DM is read from past the thread's root, so once the thread's position is
+    evicted nothing else would read its replies. A read-through file that is there but
+    unreadable seeds `through` from the start of the 24-hour window, not the newest
+    position. The cost: every DM is re-read from there, live messages since included. What it reads
+    twice is not acted on twice, within the processed-event ledger's 1,000 ids and the
+    forwarded set's 1,000 (item 9). A message the reply limit gated is never marked
+    processed, so it is recorded in `state/slack.gated.json` (the last 1,000) and
+    catch-up leaves it to the Continue button: re-read, it was gated again with a
+    second notice, or, after a restart reset the reply count, run without Continue.
 
 **The processed mark is the line between retry and no retry.** The message path marks
 `ts` processed just before `self._on_message`, after the turn text is built. The
