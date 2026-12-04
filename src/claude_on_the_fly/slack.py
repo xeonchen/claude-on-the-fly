@@ -71,6 +71,7 @@ from claude_on_the_fly.slack_watermarks import (
     DEFAULT_MAX_AGE_SECONDS,
     MAX_CATCHUP_MESSAGES,
     SlackWatermarks,
+    UnseenDmMarker,
     _event_time,
 )
 from claude_on_the_fly.source_event import SourceEvent
@@ -1504,6 +1505,10 @@ class SlackFrontend(Frontend):
         self._processed_events_cache: tuple[Path, ProcessedEvents] | None = None
         self._ingesting_events: set[tuple[str, str]] = set()
         self._watermarks_cache: tuple[Path, SlackWatermarks] | None = None
+        self._unseen_marker_cache: tuple[Path, UnseenDmMarker] | None = None
+        # A `hello` that lands while a catch-up runs starts no second scan; it
+        # sets this, and the running task scans once more when it is done.
+        self._catchup_again = False
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
         self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
@@ -1700,6 +1705,16 @@ class SlackFrontend(Frontend):
         if cached is None or cached[0] != path:
             cached = (path, SlackWatermarks(path))
             self._watermarks_cache = cached
+        return cached[1]
+
+    @property
+    def _unseen_marker(self) -> UnseenDmMarker:
+        """How far the bot's DMs with no position were read, beside the positions."""
+        path = DATA_DIR / "state" / "slack.unseen_dms.json"
+        cached = self._unseen_marker_cache
+        if cached is None or cached[0] != path:
+            cached = (path, UnseenDmMarker(path))
+            self._unseen_marker_cache = cached
         return cached[1]
 
     @property
@@ -3414,10 +3429,15 @@ class SlackFrontend(Frontend):
         # later outage in this conversation or thread was never read back and
         # its messages never forwarded (ticket 290f). It admits nobody: a
         # replayed message meets the sender filters again. A top-level message
-        # moves the channel only; the bridge opened no thread under it.
-        self._record_watermark(
-            channel, event.get("ts", ""), channel_type, event.get("thread_ts") or ""
-        )
+        # in a room moves the room only. One in a DM or group DM also opens a
+        # thread position under itself: a reply to it is invisible to the
+        # history call, so without one a reply sent during a later outage was
+        # never read back (290f r1). Rooms stay out to keep the store small.
+        ts = event.get("ts", "")
+        thread_ts = event.get("thread_ts") or ""
+        if not thread_ts and channel_type in direct_forward.DM_TYPES:
+            thread_ts = ts
+        self._record_watermark(channel, ts, channel_type, thread_ts)
         payload = direct_forward.message_payload(
             event,
             reason=reason,
@@ -3458,8 +3478,44 @@ class SlackFrontend(Frontend):
         app_id = (message.get("connection_info") or {}).get("app_id")
         if isinstance(app_id, str) and app_id:
             self._app_id = app_id
-        self._hello_task = asyncio.create_task(self._on_hello(message, None))
+        running = self._hello_task
+        if running is not None and not running.done():
+            # One scan at a time (290f r1). Two at once read the same
+            # conversations from the same positions and forwarded a message
+            # twice. This hello is not dropped: the running task scans once
+            # more when it is done, because what was lost in the gap before
+            # this hello may lie in a conversation the running scan has already
+            # read. Cancelling the running scan instead would lose nothing, but
+            # a scan cancelled after a message's forward started and before its
+            # position moved forwards that message again.
+            self._catchup_again = True
+            logger.info(
+                "Socket Mode: hello during a running catch-up; one more scan follows it"
+            )
+            return
+        self._catchup_again = False
+        self._hello_task = asyncio.create_task(self._run_hello(message))
         self._hello_task.add_done_callback(_log_catchup_failure)
+
+    async def _run_hello(self, message: dict) -> None:
+        """`_on_hello`, then one more scan for each hello that came meanwhile.
+
+        A failed first scan still lets the follow-up run; its error is raised
+        afterwards so the done callback logs it.
+        """
+        error: Exception | None = None
+        try:
+            await self._on_hello(message, None)
+        except Exception as exc:
+            error = exc
+        while self._catchup_again:
+            self._catchup_again = False
+            logger.info(
+                "Socket Mode: reconnected during catch-up, running catch-up again"
+            )
+            await self._catchup()
+        if error is not None:
+            raise error
 
     async def _on_hello(self, event, say):
         if not self._connected_once:
@@ -4084,17 +4140,78 @@ class SlackFrontend(Frontend):
         One scan ingests at most `MAX_CATCHUP_MESSAGES`, which keeps it inside
         the processed-event ledger. Every message read moves its position,
         whatever became of it, so the next scan continues past the cap.
+
+        The bot's DMs that hold no position are read first, from the unseen-DM
+        marker (`UnseenDmMarker`), which moves only when that part finished
+        with no cap and no failure. Read last, they were the part the cap cut
+        off, and a failure there recorded nothing, so the next scan's floor had
+        moved past what they missed (290f r1).
         """
-        # Before any await: a live event that lands during the scan moves the
-        # newest position past a DM message the outage missed.
-        unseen_floor = self._unseen_floor()
-        await self._replay_failed_events()
+        # Everything the scan reads from is taken before its first await (290f
+        # r1). A live event that lands meanwhile moves a position, or the
+        # newest position, past a message the outage missed.
+        scan_start = f"{time.time():.6f}"
+        cutoff = float(scan_start) - DEFAULT_MAX_AGE_SECONDS
         targets = self._catchup_targets()
-        targets += await self._unseen_dm_targets(unseen_floor)
+        known = {channel for channel, thread_ts, _ in targets if not thread_ts}
+        marker = self._unseen_marker
+        read_unseen = True
+        if marker.through is None:
+            # The first scan with no marker: today's floor, the newest
+            # position. With none, no DM is read this time (a fresh install
+            # does not replay a day of DMs), and the next scan reads from now.
+            fallback = self._unseen_floor()
+            read_unseen = fallback is not None
+            marker.seed(fallback if fallback is not None else scan_start)
+        await self._replay_failed_events()
         budget = MAX_CATCHUP_MESSAGES
+        if read_unseen:
+            unseen, listed = await self._unseen_dm_targets(known)
+            unseen_targets = []
+            for channel in unseen:
+                floor = marker.floor(channel) or scan_start
+                if float(floor) < cutoff:
+                    floor = f"{cutoff:.6f}"
+                unseen_targets.append((channel, "", floor))
+            if unseen_targets:
+                logger.info(
+                    "catch-up: %d DM(s) with no position, read from the unseen-DM marker",
+                    len(unseen_targets),
+                )
+            left, read_whole = await self._read_targets(
+                unseen_targets, budget, still_queued=len(targets)
+            )
+            if left is None:
+                return
+            budget = left
+            if listed and len(read_whole) == len(unseen_targets):
+                marker.complete(scan_start)
+            else:
+                for channel, _, _ in read_whole:
+                    marker.mark_dm(channel, scan_start)
+        await self._read_targets(targets, budget)
+
+    async def _read_targets(
+        self,
+        targets: list[tuple[str, str, str]],
+        budget: int,
+        *,
+        still_queued: int = 0,
+    ) -> tuple[int | None, list[tuple[str, str, str]]]:
+        """Read and ingest each target in order, inside the message budget.
+
+        Returns the budget left, or None once the cap stopped the scan, and
+        the targets read whole (every page fetched, none failed).
+        `still_queued` counts conversations after these, for the cap's log.
+        """
+        read_whole: list[tuple[str, str, str]] = []
         for index, (channel, thread_ts, last_ts) in enumerate(targets):
-            messages = await self._fetch_missed(channel, thread_ts, last_ts, budget)
+            messages, complete = await self._fetch_missed(
+                channel, thread_ts, last_ts, budget
+            )
             if not messages:
+                if complete:
+                    read_whole.append((channel, thread_ts, last_ts))
                 continue
             where = f"{channel}/{thread_ts}" if thread_ts else channel
             logger.info("catch-up: %d new messages in %s", len(messages), where)
@@ -4104,12 +4221,15 @@ class SlackFrontend(Frontend):
                     MAX_CATCHUP_MESSAGES,
                     len(messages) - budget,
                     where,
-                    len(targets) - index - 1,
+                    len(targets) - index - 1 + still_queued,
                 )
                 await self._ingest_missed(channel, thread_ts, messages[:budget])
-                return
+                return None, read_whole
             budget -= len(messages)
             await self._ingest_missed(channel, thread_ts, messages)
+            if complete:
+                read_whole.append((channel, thread_ts, last_ts))
+        return budget, read_whole
 
     def _catchup_targets(self) -> list[tuple[str, str, str]]:
         """Positions inside the restore window, as (channel, thread_ts, ts).
@@ -4132,23 +4252,25 @@ class SlackFrontend(Frontend):
             targets.append((key[0], key[1], last_ts))
         return targets
 
-    async def _unseen_dm_targets(self, floor: str | None) -> list[tuple[str, str, str]]:
+    async def _unseen_dm_targets(self, known: set[str]) -> tuple[list[str], bool]:
         """DMs and group DMs of the bot that hold no channel position.
 
         A conversation gets a position only once the bridge has seen a message
         in it. A colleague who opens a DM with the bot while the bridge is down
         has none, so `_catchup_targets` never names it and the message is never
-        read, not even by the direct forward (ticket 290f). Each such DM is read
-        from `_unseen_floor`.
+        read, not even by the direct forward (ticket 290f). `_catchup` reads
+        each one from the unseen-DM marker.
+
+        Returns the DMs not in `known` (the channel positions taken before the
+        scan's first await), and whether the listing finished: False when a
+        page failed, so the pass does not count as finished.
 
         DMs only. Reading every channel the bot is in on each reconnect is a
         Slack call per channel, most of them for chatter; a mention in a room
         the bridge never recorded stays unread, as before.
         """
-        if floor is None:
-            return []
-        known = set(self._active_channels)
-        targets: list[tuple[str, str, str]] = []
+        known = set(known)
+        unseen: list[str] = []
         cursor = ""
         while True:
             page = {"cursor": cursor} if cursor else {}
@@ -4163,9 +4285,10 @@ class SlackFrontend(Frontend):
                 cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             except Exception as exc:
                 # The positions already held are still read; a page listed
-                # before the failure is too.
+                # before the failure is too. The marker stays, so the next
+                # scan reads every unseen DM from the same floor again.
                 logger.warning("catch-up: could not list the bot's DMs: %s", exc)
-                break
+                return unseen, False
             for conversation in rows:
                 if not isinstance(conversation, dict):
                     continue
@@ -4178,19 +4301,16 @@ class SlackFrontend(Frontend):
                 self._channel_types.setdefault(
                     channel, "mpim" if conversation.get("is_mpim") else "im"
                 )
-                targets.append((channel, "", floor))
+                unseen.append(channel)
             if not cursor:
                 break
-        if targets:
-            logger.info(
-                "catch-up: %d DM(s) with no position, read from %s",
-                len(targets),
-                floor,
-            )
-        return targets
+        return unseen, True
 
     def _unseen_floor(self) -> str | None:
-        """Where a DM with no position is read from, or None to read none.
+        """The unseen-DM marker's first value, or None to read no DM this time.
+
+        Used once, when no marker is on record yet; from then on the marker is
+        the floor.
 
         The newest position on record: a message addressed to the bot that the
         bridge saw live recorded a position at least that new (the direct
@@ -4198,7 +4318,7 @@ class SlackFrontend(Frontend):
         than it is missing. Never older than the restore window, the same 24 h
         every position is held to. With nothing on record there is no sign of
         when the bridge was last up, and a fresh install must not replay a day
-        of every DM, so none is read.
+        of every DM, so none is read; the marker then starts at that scan.
         """
         candidates = [
             *self._active_channels.values(),
@@ -4222,8 +4342,9 @@ class SlackFrontend(Frontend):
 
     async def _fetch_missed(
         self, channel: str, thread_ts: str, last_ts: str, budget: int
-    ) -> list[dict]:
-        """Messages after `last_ts` in one channel or thread, oldest first.
+    ) -> tuple[list[dict], bool]:
+        """Messages after `last_ts` in one channel or thread, oldest first,
+        and False when a call failed, so what came back may be short.
 
         Paging stops once more than `budget` messages are held: the rest is past
         the cap anyway. Both calls give the oldest page first when only `oldest`
@@ -4231,6 +4352,7 @@ class SlackFrontend(Frontend):
         oldest, and the position never passes a message nobody read.
         """
         messages: list[dict] = []
+        complete = True
         cursor = ""
         while True:
             page = {"cursor": cursor} if cursor else {}
@@ -4259,6 +4381,7 @@ class SlackFrontend(Frontend):
                     f"{channel}/{thread_ts}" if thread_ts else channel,
                     exc,
                 )
+                complete = False
                 break
             # Slack returns the thread root on every replies page.
             messages.extend(
@@ -4267,7 +4390,8 @@ class SlackFrontend(Frontend):
             cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             if not cursor or len(messages) > budget:
                 break
-        return sorted(messages, key=lambda msg: _event_time(msg.get("ts", "")) or 0)
+        ordered = sorted(messages, key=lambda msg: _event_time(msg.get("ts", "")) or 0)
+        return ordered, complete
 
     async def _ingest_missed(
         self, channel: str, thread_ts: str, messages: list[dict]
