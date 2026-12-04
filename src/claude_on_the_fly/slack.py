@@ -3794,13 +3794,22 @@ class SlackFrontend(Frontend):
 
         Oldest first, so the backlog reaches the agent in the order it was typed.
 
-        Every human replay carries the `$continue` prefix, not only the
-        first. The prefix is what resets the budget, and a backlog longer
-        than the limit would otherwise re-gate its own tail on the way
-        through. A bot event replays verbatim instead -- control prefixes
-        are a human privilege, and prefixing one would either be ignored
-        as ordinary text in the prompt or, worse, honoured -- with the
-        budget reset directly here, the way `_on_replay_action` does it.
+        The budget is reset before every replay from a sender who is not
+        silenced, not only the first, as `_on_replay_action` does: each replay
+        is charged on its way to the agent, and a backlog longer than the limit
+        would otherwise re-gate its own tail. A silenced sender's replay is not
+        reset: it is charged, and once the count reaches the limit it is gated
+        again into the fresh backlog, so one press runs at most the limit of a
+        looping silenced bot's backlog, and the rest is held for the next
+        Continue (ticket 1db4, Critic r2 MED-A). It used to be reset by putting
+        `$continue` in front of each replay, and that prefix is not usable: an
+        owner's replay then took the owner-`$continue` branch, which empties
+        `_gated_msgs`, so a message gated again while the replay ran was thrown
+        away (ticket 1db4, Critic r1 MED-1). For the same reason a `$continue`
+        the sender typed is replayed with `continue_replay`, so it never takes
+        that branch either (Critic r2 LOW-B). The caller already popped the
+        backlog this replay drains, so `_gated_msgs` now holds only what was
+        gated after the press, and that waits for the next Continue.
 
         The stored events are replayed, so the text, the files, the forwards and
         the channel type are the ones the live path saw. The replay goes back
@@ -3822,7 +3831,9 @@ class SlackFrontend(Frontend):
                 continue
             self._reply_counts[session_id] = 0
             replay = dict(event)
-            await self._ingest_event(replay, original_event=event, replayed=True)
+            await self._ingest_event(
+                replay, original_event=event, replayed=True, continue_replay=True
+            )
             # `_ingest_event` returns nothing whether it ran the message or
             # dropped it, and every drop logs at debug. The ts is marked
             # processed on the one path that reaches the agent, so this is what
@@ -4658,7 +4669,12 @@ class SlackFrontend(Frontend):
         await self._catchup()
 
     async def _ingest_event(
-        self, event: dict, *, original_event: dict | None = None, replayed: bool = False
+        self,
+        event: dict,
+        *,
+        original_event: dict | None = None,
+        replayed: bool = False,
+        continue_replay: bool = False,
     ) -> None:
         # Reconnects can deliver the same event while its first copy awaits Slack.
         # Keep failed and gated events eligible for a later replay.
@@ -4669,7 +4685,10 @@ class SlackFrontend(Frontend):
         self._ingesting_events.add(event_key)
         try:
             await self._process_event(
-                event, original_event=original_event, replayed=replayed
+                event,
+                original_event=original_event,
+                replayed=replayed,
+                continue_replay=continue_replay,
             )
         except Exception as exc:
             # Bolt catches this and keeps the daemon up, so a handler bug fails
@@ -4706,8 +4725,19 @@ class SlackFrontend(Frontend):
         self._failed_events.record_failure(event)
 
     async def _process_event(
-        self, event: dict, *, original_event: dict | None = None, replayed: bool = False
+        self,
+        event: dict,
+        *,
+        original_event: dict | None = None,
+        replayed: bool = False,
+        continue_replay: bool = False,
     ) -> None:
+        # `continue_replay` marks a replay by the Continue button
+        # (`_replay_gated`): a `$continue` in it was typed before the press, so
+        # it is stripped as a command word and never takes the branch that
+        # resets the budget and empties `_gated_msgs` (ticket 1db4, Critic r2
+        # LOW-B). `replayed` alone is not that signal: the mention card and the
+        # catch-up replay set it too, and their behaviour is unchanged.
         subtype = event.get("subtype")
         # Team binding first: an event from another workspace is not ours
         # to act on, whatever sender it names.

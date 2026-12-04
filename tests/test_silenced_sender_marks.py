@@ -1038,9 +1038,9 @@ async def test_a_silenced_continue_sends_no_prefix_to_the_agent():
 
 
 async def test_a_silenced_message_replayed_by_continue_sends_no_prefix():
-    """The Continue button replays every gated event with a `$continue` prefix.
-    The owner's is stripped by the branch that resets the budget; a silenced
-    sender's went to the agent as typed, twice over for a typed `$continue`."""
+    """The Continue button replays every gated event as typed, with no prefix of
+    its own (1db4 Critic r1 MED-1). A silenced sender's typed `$continue` is a
+    command word, not something it said: the agent gets the text after it."""
     from claude_on_the_fly.slack import reply_soft_limit
 
     fe, _ = _commanded(SILENT)
@@ -1236,11 +1236,116 @@ async def test_an_owner_message_gated_during_a_continue_replay_is_not_lost(
     held = [e.get("text") for e in fe._gated_msgs.get(SESSION, [])]
     assert sum("owner live" in body for body in sent) + held.count("owner live") == 1
     assert sum("owner late" in body for body in sent) == 1
-    # Every silenced message ran once, each charged to the thread's budget.
+    # Each silenced message either ran exactly once or is still held, and none
+    # is lost; every one that ran was charged to the thread's budget.
     for n in range(20):
         pattern = re.compile(rf"\bfyi {n}\b")
-        assert sum(bool(pattern.search(body)) for body in sent) == 1, n
+        ran = sum(bool(pattern.search(body)) for body in sent)
+        assert ran + held.count(f"fyi {n}") == 1, n
     assert charge.call_count == len(sent)
+    assert not any("$continue" in body for body in sent)
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, Critic r2 MED-A: one Continue press does not run a silenced
+# sender's whole backlog. Its replays stay charged, and past the limit they are
+# gated again into the fresh backlog: held, never emptied, never discarded.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [None, 3])
+async def test_one_continue_runs_at_most_the_limit_of_a_silenced_backlog(
+    limit, monkeypatch
+):
+    """Fifty silenced gated messages, then one owner gated message. The owner
+    presses Continue: the silenced turns dispatched are at most the soft limit,
+    the rest are still held, and the owner's message runs exactly once."""
+    import re
+
+    from claude_on_the_fly import slack as slack_mod
+
+    if limit is not None:
+        monkeypatch.setattr(slack_mod, "reply_soft_limit", lambda: limit)
+    budget = slack_mod.reply_soft_limit()
+    flood = 50
+    assert flood <= slack_mod.GATED_MSG_BACKLOG_MAX
+    assert budget < flood
+    fe, _ = _commanded(SPEAKER)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = budget
+    serial = iter(range(200, 1000))
+
+    def ts() -> str:
+        return f"1790000000.{next(serial):06d}"
+
+    with patch.object(fe, "_schedule_reply_limit_warning"):
+        for n in range(flood):
+            await fe._ingest_event(_event(SILENT, ts(), f"fyi {n}"))
+        await fe._ingest_event(_event(SPEAKER, ts(), "owner said"))
+        fe._on_message.assert_not_awaited()
+
+        await fe._on_continue_action(_continue_tap(SPEAKER))
+
+    sent = _dispatched(fe)
+    held = [e.get("text") for e in fe._gated_msgs.get(SESSION, [])]
+    silenced_sent = [body for body in sent if re.search(r"\bfyi \d+\b", body)]
+    assert len(silenced_sent) <= budget
+    assert len(held) == flood - len(silenced_sent)
+    for n in range(flood):
+        pattern = re.compile(rf"\bfyi {n}\b")
+        ran = sum(bool(pattern.search(body)) for body in sent)
+        assert ran + held.count(f"fyi {n}") == 1, n
+    assert sum("owner said" in body for body in sent) == 1
+    assert "owner said" not in held
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, Critic r2 LOW-B: a replayed `$continue` never takes the cancel
+# branch. A sender silenced when it typed `$continue later` and unsilenced
+# before the press used to empty the backlog gated during the replay.
+# ---------------------------------------------------------------------------
+
+
+async def test_a_replayed_continue_from_a_since_unsilenced_sender_keeps_the_backlog(
+    monkeypatch,
+):
+    from claude_on_the_fly import slack as slack_mod
+
+    monkeypatch.setattr(slack_mod, "reply_soft_limit", lambda: 1)
+    fe, _ = _commanded(SPEAKER)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = 1
+    live_ts = "1790000000.000900"
+
+    with patch.object(fe, "_schedule_reply_limit_warning"):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "owner first"))
+        await fe._ingest_event(_event(SILENT, "1790000000.000300", "$continue later"))
+        fe._on_message.assert_not_awaited()
+        assert [e["ts"] for e in fe._gated_msgs[SESSION]] == [
+            "1790000000.000200",
+            "1790000000.000300",
+        ]
+        # Unsilenced before anyone presses Continue.
+        fe._pinned_silent_sender_ids = set()
+
+        calls = 0
+
+        async def agent_turn(*args, **kwargs):
+            # The first replay spends the budget, so this live message is
+            # gated into the fresh backlog while the replay is still running.
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await fe._ingest_event(_event(SPEAKER, live_ts, "owner live"))
+
+        fe._on_message.side_effect = agent_turn
+        await fe._on_continue_action(_continue_tap(SPEAKER))
+
+    sent = _dispatched(fe)
+    held = [e["ts"] for e in fe._gated_msgs.get(SESSION, [])]
+    assert held == [live_ts]
+    assert sum("owner first" in body for body in sent) == 1
+    assert sum("later" in body for body in sent) == 1
     assert not any("$continue" in body for body in sent)
 
 
