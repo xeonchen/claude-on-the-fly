@@ -69,6 +69,7 @@ class SlackWatermarks:
         self._path = path
         self._capacity = capacity
         self._entries: OrderedDict[tuple[str, str], SlackWatermark] = OrderedDict()
+        self._unseen_seed: str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -85,6 +86,9 @@ class SlackWatermarks:
         if not isinstance(rows, list):
             logger.warning("slack watermarks: ignoring malformed %s", self._path)
             return
+        seed = raw.get("unseen_seed")
+        if isinstance(seed, str) and _event_time(seed) is not None:
+            self._unseen_seed = seed
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -148,11 +152,32 @@ class SlackWatermarks:
             self._entries.popitem(last=False)
         self._save()
 
+    @property
+    def unseen_seed(self) -> str | None:
+        """The unseen-DM marker's first value, kept here only when the marker's
+        own file could not be written; None otherwise."""
+        return self._unseen_seed
+
+    def keep_unseen_seed(self, ts: str) -> None:
+        """Keep the unseen-DM marker's first value in this file too.
+
+        Called when the marker's own file could not be written. Without it, a
+        restart finds no marker and seeds it again from `newest()`, which this
+        file may by then hold past a message no pass read. Every later write of
+        this file carries it, so a position written past it carries it too.
+        Set once; never moves.
+        """
+        if self._unseen_seed is not None or _event_time(ts) is None:
+            return
+        self._unseen_seed = ts
+        self._save()
+
     def newest(self) -> str | None:
         """The latest timestamp on record, whatever its age, or None when empty.
 
-        Catch-up reads a DM it holds no position for from here: what came
-        before it reached the bridge live.
+        Seeds the unseen-DM marker the first time there is none (see
+        `UnseenDmMarker`); from then on that marker, not this, is where a DM
+        with no position is read from.
         """
         newest: str | None = None
         newest_time = 0.0
@@ -181,7 +206,11 @@ class SlackWatermarks:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_name(f"{self._path.name}.tmp")
-            body = {"channels": [asdict(entry) for entry in self._entries.values()]}
+            body: dict = {
+                "channels": [asdict(entry) for entry in self._entries.values()]
+            }
+            if self._unseen_seed is not None:
+                body["unseen_seed"] = self._unseen_seed
             tmp.write_text(json.dumps(body), encoding="utf-8")
             tmp.replace(self._path)
         except OSError as exc:
@@ -194,9 +223,14 @@ class UnseenDmMarker:
     A DM or group DM gets a position only once the bridge has seen a message in
     it, so catch-up lists the bot's DMs and reads the ones with none from a
     floor (ticket 290f). This file holds that floor. `through` moves forward
-    only when a pass read every such DM with no listing failure, no read
-    failure and no cap; a pass that stops short leaves it where it was, so the
-    next pass reads the same span again instead of losing it.
+    only when a pass read every DM and group DM whole, with no listing failure,
+    no read failure and no cap: the ones with no position, and the ones it
+    holds a position for too. A DM whose read stops short and which later
+    holds no position (aged out, or evicted before a restart) is read from
+    here, so this must not have moved past what that read missed. A pass that
+    stops short leaves it where it was, so the next pass reads the same span
+    again instead of losing it; `lower` takes it back further for a known DM
+    whose position is older still.
 
     `dms` serves a pass that stopped short: a DM read whole in it is read next
     time from where that pass began, not from the old floor again. A finished
@@ -252,9 +286,27 @@ class UnseenDmMarker:
             return None
         return max(candidates, key=lambda ts: _event_time(ts) or 0)
 
-    def seed(self, ts: str) -> None:
-        """Set `through` when none is on record yet; never moves an existing one."""
+    def seed(self, ts: str) -> bool:
+        """Set `through` when none is on record yet; never moves an existing one.
+
+        Returns False only when it set `through` and could not write it.
+        """
         if self._through is not None or _event_time(ts) is None:
+            return True
+        self._through = ts
+        return self._save()
+
+    def lower(self, ts: str) -> None:
+        """Move `through` back to `ts` when it is newer; never forward.
+
+        For a DM read from a position that stopped short: should that position
+        later be gone, the DM is read from here, which must not be past what
+        the read missed.
+        """
+        ts_time = _event_time(ts)
+        if ts_time is None or self._through is None:
+            return
+        if (_event_time(self._through) or 0) <= ts_time:
             return
         self._through = ts
         self._save()
@@ -285,7 +337,7 @@ class UnseenDmMarker:
         }
         self._save()
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_name(f"{self._path.name}.tmp")
@@ -296,3 +348,5 @@ class UnseenDmMarker:
             logger.warning(
                 "slack unseen-DM marker: could not write %s: %s", self._path, exc
             )
+            return False
+        return True
