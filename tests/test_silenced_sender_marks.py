@@ -97,14 +97,31 @@ def _event(user: str, ts: str, text: str = "hello") -> dict:
     }
 
 
-def _posts(fe: SlackFrontend) -> list[str]:
-    """The text of every post into the room, of any kind."""
+def _posts(
+    fe: SlackFrontend,
+    respond: AsyncMock | None = None,
+    ack: AsyncMock | None = None,
+) -> list[str]:
+    """The text of every post into the room, of any kind.
+
+    Bolt's `respond` (it posts to the command's response_url, an ephemeral by
+    default) counts as a post on every call. Its `ack` counts only when it
+    carries something: a bare `ack()` is the receipt Slack requires and shows
+    nothing, but `ack("text")` or `ack(text=...)` is a reply the sender sees.
+    """
     client = fe._app.client
     found = []
     for name in POSTING_METHODS:
         for call in getattr(client, name).await_args_list:
             if call.kwargs.get("channel") == ROOM:
                 found.append(str(call.kwargs.get("text", "")))
+    if respond is not None:
+        for call in respond.await_args_list:
+            found.append(str(call.args[0] if call.args else call.kwargs))
+    if ack is not None:
+        for call in ack.await_args_list:
+            if call.args or call.kwargs:
+                found.append(str(call.args[0] if call.args else call.kwargs))
     return found
 
 
@@ -751,3 +768,134 @@ async def test_an_untagged_channel_message_from_a_silenced_sender_gets_no_hint(u
         await fe._ingest_event(event)
 
     assert hint.await_count == (0 if user == SILENT else 1)
+
+
+# ---------------------------------------------------------------------------
+# Rebase Critic MED-1: the slash command, the message shortcut and the skill
+# picker. With no owner list `_is_owner` is `_is_allowed`, so a silenced but
+# allowed sender reached all three: an anchor post and an unmarked turn whose
+# reply went to the room. With a list, a silenced non-owner was told "Not
+# authorized." by `respond`. A silenced sender's command is dropped, as its
+# `$job` is: no turn is dispatched at all, so there is no turn to mark.
+# ---------------------------------------------------------------------------
+
+
+def _picker_patches():
+    return (
+        patch("claude_on_the_fly.slack.cached_skills", AsyncMock(return_value=[])),
+        patch("claude_on_the_fly.slack.get_backend", MagicMock()),
+    )
+
+
+def _with_owners(fe: SlackFrontend, owners: set[str] | None) -> None:
+    fe._app.client.views_open = AsyncMock(return_value={"ok": True})
+    if owners is not None:
+        fe._pinned_owner_sender_ids = owners
+
+
+@pytest.mark.parametrize("owners", [None, {SPEAKER}])
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_slash_command_from_a_silenced_sender_posts_and_runs_nothing(
+    user, owners
+):
+    fe, _ = _commanded(user)
+    _with_owners(fe, owners)
+    ack, respond = AsyncMock(), AsyncMock()
+
+    await fe._handle_slash_command(
+        ack,
+        {"text": "some-skill do it", "channel_id": ROOM, "user_id": user},
+        {"trigger_id": "trig"},
+        respond,
+    )
+
+    ack.assert_awaited_once_with()
+    if user == SILENT:
+        assert _posts(fe, respond, ack) == []
+        fe._on_message.assert_not_awaited()
+        fe._app.client.views_open.assert_not_awaited()
+    else:
+        assert _posts(fe, respond, ack) == ["Running `/some-skill do it`…"]
+        fe._on_message.assert_awaited_once()
+        assert fe._on_message.await_args.args[1] == "/some-skill do it"
+
+
+@pytest.mark.parametrize("owners", [None, {SPEAKER}])
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_bare_slash_command_from_a_silenced_sender_opens_no_picker(
+    user, owners
+):
+    fe, _ = _commanded(user)
+    _with_owners(fe, owners)
+    ack, respond = AsyncMock(), AsyncMock()
+
+    p1, p2 = _picker_patches()
+    with p1, p2:
+        await fe._handle_slash_command(
+            ack,
+            {"text": "", "channel_id": ROOM, "user_id": user},
+            {"trigger_id": "trig"},
+            respond,
+        )
+
+    ack.assert_awaited_once_with()
+    assert _posts(fe, respond, ack) == []
+    fe._on_message.assert_not_awaited()
+    assert fe._app.client.views_open.await_count == (0 if user == SILENT else 1)
+
+
+@pytest.mark.parametrize("owners", [None, {SPEAKER}])
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_the_run_skill_shortcut_from_a_silenced_sender_opens_nothing(
+    user, owners
+):
+    fe, _ = _commanded(user)
+    _with_owners(fe, owners)
+    ack = AsyncMock()
+    shortcut = {
+        "trigger_id": "trig",
+        "channel": {"id": ROOM},
+        "user": {"id": user},
+        "message": {"ts": "1790000000.000200", "thread_ts": THREAD},
+    }
+
+    p1, p2 = _picker_patches()
+    with p1, p2:
+        await fe._handle_run_skill_shortcut(ack, shortcut)
+
+    ack.assert_awaited_once_with()
+    assert _posts(fe, ack=ack) == []
+    fe._on_message.assert_not_awaited()
+    assert fe._app.client.views_open.await_count == (0 if user == SILENT else 1)
+
+
+@pytest.mark.parametrize("owners", [None, {SPEAKER}])
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_picker_submit_from_a_silenced_sender_posts_and_runs_nothing(
+    user, owners
+):
+    """No thread in the metadata, as from a bare slash command: the run would
+    post an anchor into the room and dispatch the skill under it."""
+    fe, _ = _commanded(user)
+    _with_owners(fe, owners)
+    ack = AsyncMock()
+    view = {
+        "private_metadata": f"{ROOM}:{user}:",
+        "state": {
+            "values": {
+                "skill": {"cof_skill": {"selected_option": {"value": "some-skill"}}},
+                "args": {"cof_args": {"value": "do it"}},
+            }
+        },
+    }
+
+    await fe._handle_picker_submit(ack, view)
+
+    ack.assert_awaited_once_with()
+    if user == SILENT:
+        assert _posts(fe, ack=ack) == []
+        fe._on_message.assert_not_awaited()
+    else:
+        assert _posts(fe, ack=ack) == ["Running `/some-skill do it`…"]
+        fe._on_message.assert_awaited_once()
+        assert fe._on_message.await_args.args[1] == "/some-skill do it"
