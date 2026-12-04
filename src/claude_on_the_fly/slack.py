@@ -2580,9 +2580,9 @@ class SlackFrontend(Frontend):
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring suggestion click from %s", sender_id)
             return
-        # A silenced presser is told nothing: not the refusal, not a duplicate
-        # or rate-limit ephemeral, not a ledger failure (ticket a4e0). The
-        # menu is still retired, which edits the bot's own message.
+        # A silenced presser is told nothing: not the refusal, not the
+        # duplicate ephemeral, not a ledger failure (ticket a4e0). The menu is
+        # still retired, which edits the bot's own message.
         silenced = self._is_silenced(sender_id)
         # The label comes straight from the clicked button's payload: it is
         # the label we rendered, so no per-message state and no index
@@ -3102,6 +3102,15 @@ class SlackFrontend(Frontend):
         logger.info(
             "slack: slash command text=%s channel=%s", logs.redact(text), channel
         )
+        # Before the owner check, as for the `$job` trigger: a silenced owner
+        # runs nothing (no picker, no anchor post, no turn), and a silenced
+        # non-owner is not told "Not authorized." The bare ack is the receipt
+        # Slack requires and shows the sender nothing (ticket a4e0, rebase
+        # Critic MED-1).
+        if self._is_silenced(user_id):
+            await ack()
+            self._ignore_silenced_command(channel, None, "slash command", user_id)
+            return
         if not self._is_owner(user_id):
             logger.info("slack: slash command from %s denied (not owner)", user_id)
             await ack()
@@ -3127,13 +3136,19 @@ class SlackFrontend(Frontend):
         await ack()
         channel = (shortcut.get("channel") or {}).get("id", "")
         user_id = (shortcut.get("user") or {}).get("id", "")
-        if not self._is_owner(user_id):
-            logger.info("slack: run-skill shortcut from %s denied (not owner)", user_id)
-            return
         message = shortcut.get("message") or {}
         # A message shortcut carries the message it fired on; use its thread so
         # the run continues that thread (thread_ts for a reply, else its own ts).
         thread_ts = message.get("thread_ts") or message.get("ts")
+        # A silenced sender's shortcut opens no picker (ticket a4e0).
+        if self._is_silenced(user_id):
+            self._ignore_silenced_command(
+                channel, thread_ts, "run-skill shortcut", user_id
+            )
+            return
+        if not self._is_owner(user_id):
+            logger.info("slack: run-skill shortcut from %s denied (not owner)", user_id)
+            return
         logger.info(
             "slack: run-skill shortcut channel=%s thread_ts=%s", channel, thread_ts
         )
@@ -3206,6 +3221,14 @@ class SlackFrontend(Frontend):
         channel, _, rest = (view.get("private_metadata") or "").partition(":")
         user_id, _, thread_ts = rest.partition(":")
         if not skill or not channel:
+            return
+        # The picker is never opened for a silenced sender, so this is a modal
+        # opened before the id was silenced, or a replayed payload: it posts no
+        # anchor and dispatches no turn (ticket a4e0).
+        if self._is_silenced(user_id):
+            self._ignore_silenced_command(
+                channel, thread_ts or None, "skill picker submit", user_id
+            )
             return
         if not self._is_owner(user_id):
             logger.info("slack: picker submit from %s denied (not owner)", user_id)
