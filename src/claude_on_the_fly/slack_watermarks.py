@@ -186,3 +186,113 @@ class SlackWatermarks:
             tmp.replace(self._path)
         except OSError as exc:
             logger.warning("slack watermarks: could not write %s: %s", self._path, exc)
+
+
+class UnseenDmMarker:
+    """How far catch-up has read the bot's DMs that hold no position.
+
+    A DM or group DM gets a position only once the bridge has seen a message in
+    it, so catch-up lists the bot's DMs and reads the ones with none from a
+    floor (ticket 290f). This file holds that floor. `through` moves forward
+    only when a pass read every such DM with no listing failure, no read
+    failure and no cap; a pass that stops short leaves it where it was, so the
+    next pass reads the same span again instead of losing it.
+
+    `dms` serves a pass that stopped short: a DM read whole in it is read next
+    time from where that pass began, not from the old floor again. A finished
+    pass clears it, so it holds at most the bot's DMs, and only between an
+    unfinished pass and the next finished one.
+
+    Kept apart from `SlackWatermarks` on purpose: that file is capped at 100
+    entries, and an entry per DM read would push real positions out of it.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._through: str | None = None
+        self._dms: dict[str, str] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "slack unseen-DM marker: ignoring unreadable %s: %s", self._path, exc
+            )
+            return
+        if not isinstance(raw, dict):
+            logger.warning("slack unseen-DM marker: ignoring malformed %s", self._path)
+            return
+        through = raw.get("through")
+        if isinstance(through, str) and _event_time(through) is not None:
+            self._through = through
+        dms = raw.get("dms")
+        if isinstance(dms, dict):
+            for channel, ts in dms.items():
+                if (
+                    isinstance(channel, str)
+                    and channel
+                    and isinstance(ts, str)
+                    and _event_time(ts) is not None
+                ):
+                    self._dms[channel] = ts
+
+    @property
+    def through(self) -> str | None:
+        """Where every DM with no position was last read through, or None."""
+        return self._through
+
+    def floor(self, channel: str) -> str | None:
+        """The later of `through` and this DM's own read-through, or None."""
+        candidates = [ts for ts in (self._through, self._dms.get(channel)) if ts]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda ts: _event_time(ts) or 0)
+
+    def seed(self, ts: str) -> None:
+        """Set `through` when none is on record yet; never moves an existing one."""
+        if self._through is not None or _event_time(ts) is None:
+            return
+        self._through = ts
+        self._save()
+
+    def mark_dm(self, channel: str, ts: str) -> None:
+        """One DM read whole through `ts`, in a pass that may not finish."""
+        ts_time = _event_time(ts)
+        if not channel or ts_time is None:
+            return
+        current = self._dms.get(channel)
+        if current is not None and (_event_time(current) or 0) >= ts_time:
+            return
+        self._dms[channel] = ts
+        self._save()
+
+    def complete(self, ts: str) -> None:
+        """A pass read every DM with no position: move `through` up to `ts`."""
+        ts_time = _event_time(ts)
+        if ts_time is None:
+            return
+        if self._through is None or (_event_time(self._through) or 0) < ts_time:
+            self._through = ts
+        through_time = _event_time(self._through) or 0
+        self._dms = {
+            channel: own
+            for channel, own in self._dms.items()
+            if (_event_time(own) or 0) > through_time
+        }
+        self._save()
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(f"{self._path.name}.tmp")
+            body = {"through": self._through, "dms": self._dms}
+            tmp.write_text(json.dumps(body), encoding="utf-8")
+            tmp.replace(self._path)
+        except OSError as exc:
+            logger.warning(
+                "slack unseen-DM marker: could not write %s: %s", self._path, exc
+            )

@@ -42,6 +42,8 @@ OWNER = "U0OWNER"
 KNOWN_DM = "D0KNOWN"
 NEW_DM = "D0NEWDM"
 NEW_MPIM = "G0NEWMPIM"
+OTHER_DM = "D0OTHERDM"
+BUSY_DM = "D0BUSYDM"
 ROOM = "C0ROOM"
 POSTING_METHODS = ("chat_postMessage", "chat_postEphemeral", "files_upload_v2")
 
@@ -98,6 +100,9 @@ def forwarded(monkeypatch) -> list[dict]:
 async def _drain(fe: SlackFrontend) -> None:
     while fe._forward_tasks:
         await asyncio.gather(*list(fe._forward_tasks), return_exceptions=True)
+        # A finished task leaves the set by its done callback, which the loop
+        # runs on a later pass; without this the loop can spin on it.
+        await asyncio.sleep(0)
 
 
 def _watermark_file() -> SlackWatermarks:
@@ -109,6 +114,35 @@ def _history(by_channel: dict[str, list[dict]]):
         return {"messages": list(by_channel.get(channel, []))}
 
     return history
+
+
+def _slack_history(
+    by_channel: dict[str, list[dict]], *, fail_once: frozenset[str] = frozenset()
+):
+    """`conversations.history` as Slack answers it: only messages after
+    `oldest`, newest first, yielding to the loop as a real call does. A channel
+    in `fail_once` raises on its first call only."""
+    failed: set[str] = set()
+
+    async def history(*, channel: str, oldest: str = "0", **_kwargs) -> dict:
+        await asyncio.sleep(0)
+        if channel in fail_once and channel not in failed:
+            failed.add(channel)
+            raise Exception("network")
+        newer = [
+            m for m in by_channel.get(channel, []) if float(m["ts"]) > float(oldest)
+        ]
+        return {"messages": sorted(newer, key=lambda m: float(m["ts"]), reverse=True)}
+
+    return history
+
+
+def _oldest_read(fe: SlackFrontend, channel: str) -> list[str]:
+    return [
+        c.kwargs["oldest"]
+        for c in fe._app.client.conversations_history.await_args_list
+        if c.kwargs["channel"] == channel
+    ]
 
 
 def _assert_nothing_posted(fe: SlackFrontend) -> None:
@@ -509,3 +543,317 @@ class TestChannelChatterIsNotForwarded:
 
         (call,) = fe._app.client.users_conversations.await_args_list
         assert call.kwargs["types"] == "im,mpim"
+
+
+# ---------------------------------------------------------------------------
+# A pass over unseen DMs that does not finish loses nothing (290f r1, HIGH-1)
+# ---------------------------------------------------------------------------
+
+
+async def _two_hellos_apart(fe: SlackFrontend) -> None:
+    """A start, then a reconnect after a second outage."""
+    await fe._on_hello({}, None)
+    await _drain(fe)
+    await fe._on_hello({}, None)
+    await _drain(fe)
+
+
+class TestUnfinishedUnseenPass:
+    async def test_cap_hit_with_an_unseen_dm_pending(self, fe, forwarded, monkeypatch):
+        """The cap stops the scan in one unseen DM; the next one, whose message
+        is older than everything the scan did read, is read on the next hello."""
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": BUSY_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}
+        )
+        busy = [
+            {"ts": _ts(300 - i), "text": f"busy {i}", "user": STRANGER}
+            for i in range(3)
+        ]
+        waiting = {"ts": _ts(400), "text": "still waiting", "user": STRANGER}
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {BUSY_DM: busy, NEW_DM: [waiting]}
+        )
+
+        await _two_hellos_apart(fe)
+
+        texts = [p["text"] for p in forwarded]
+        assert texts.count("still waiting") == 1
+        assert sorted(t for t in texts if t.startswith("busy")) == [
+            "busy 0",
+            "busy 1",
+            "busy 2",
+        ]
+
+    async def test_listing_failure(self, fe, forwarded):
+        """The listing fails while a known DM moves the newest position past
+        the unseen DM's message; the next hello still reads it."""
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.side_effect = [
+            Exception("network"),
+            _bot_dms({"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}),
+        ]
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {
+                KNOWN_DM: [{"ts": _ts(200), "text": "in a known dm", "user": STRANGER}],
+                NEW_DM: [{"ts": _ts(400), "text": "still waiting", "user": STRANGER}],
+            }
+        )
+
+        await _two_hellos_apart(fe)
+
+        assert [p["text"] for p in forwarded].count("still waiting") == 1
+
+    async def test_one_dm_fetch_failure(self, fe, forwarded):
+        """One unseen DM's read fails while another moves the newest position
+        past its message; the next hello still reads it."""
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}, {"id": OTHER_DM, "is_im": True}
+        )
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {
+                NEW_DM: [{"ts": _ts(400), "text": "still waiting", "user": STRANGER}],
+                OTHER_DM: [{"ts": _ts(200), "text": "other", "user": STRANGER}],
+            },
+            fail_once=frozenset({NEW_DM}),
+        )
+
+        await _two_hellos_apart(fe)
+
+        texts = [p["text"] for p in forwarded]
+        assert texts.count("still waiting") == 1
+        assert texts.count("other") == 1
+
+    async def test_a_finished_pass_moves_the_floor(self, fe, forwarded):
+        """A pass that read every unseen DM leaves a marker: the next one
+        starts from where that pass began, not from an older position."""
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}
+        )
+
+        before_first = time.time()
+        await fe._catchup()
+        await fe._catchup()
+
+        first, second = _oldest_read(fe, NEW_DM)
+        assert float(first) < before_first
+        assert float(second) >= before_first - 1e-3
+
+    async def test_the_marker_survives_a_restart(self, fe, forwarded):
+        """The marker is on disk beside the positions: a new process reads an
+        unseen DM from it, not from the newest position."""
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}
+        )
+        before_first = time.time()
+        await fe._catchup()
+
+        restarted = _make()
+        restarted._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}
+        )
+        await restarted._on_hello({}, None)
+
+        (oldest,) = _oldest_read(restarted, NEW_DM)
+        assert float(oldest) >= before_first - 1e-3
+
+    async def test_a_fresh_install_reads_dms_from_its_first_scan_on(
+        self, fe, forwarded
+    ):
+        """Nothing on record: the first scan still reads no DM, but a stranger
+        who writes during the next outage is read back."""
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}
+        )
+        await fe._catchup()
+        fe._app.client.conversations_history.assert_not_awaited()
+
+        missed = {"ts": _ts(-1), "text": "after the first scan", "user": STRANGER}
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {NEW_DM: [missed]}
+        )
+        await fe._catchup()
+        await _drain(fe)
+
+        assert [p["text"] for p in forwarded] == ["after the first scan"]
+
+
+# ---------------------------------------------------------------------------
+# A forwarded top-level DM records its thread (290f r1, MED-2)
+# ---------------------------------------------------------------------------
+
+
+class TestThreadUnderAForwardedDm:
+    async def test_reply_during_an_outage_is_read_back(self, fe, forwarded):
+        """No live reply ever recorded the thread: the forward of its top-level
+        message did."""
+        root = _ts(600)
+        await fe._ingest_event(
+            {
+                "ts": root,
+                "channel": NEW_DM,
+                "channel_type": "im",
+                "user": STRANGER,
+                "text": "first",
+            }
+        )
+        await _drain(fe)
+        assert [p["text"] for p in forwarded] == ["first"]
+        forwarded.clear()
+
+        fe._app.client.conversations_replies.return_value = {
+            "messages": [
+                {"ts": root, "text": "first", "user": STRANGER},
+                {
+                    "ts": _ts(60),
+                    "thread_ts": root,
+                    "parent_user_id": STRANGER,
+                    "text": "under my first message",
+                    "user": STRANGER,
+                },
+            ]
+        }
+        fe._connected_once = True
+        await fe._on_hello({}, None)
+        await _drain(fe)
+
+        assert [p["text"] for p in forwarded] == ["under my first message"]
+
+    async def test_a_channel_mention_records_no_thread(self, fe, forwarded):
+        """Channels stay as they were: the room only."""
+        ts = _ts(10)
+        await fe._ingest_event(
+            {
+                "ts": ts,
+                "channel": ROOM,
+                "channel_type": "channel",
+                "user": STRANGER,
+                "text": f"<@{OWN}> can you look",
+            }
+        )
+        await _drain(fe)
+
+        assert fe._active_channels.get(ROOM) == ts
+        assert (ROOM, ts) not in fe._active_threads
+
+
+# ---------------------------------------------------------------------------
+# One scan at a time; an empty read is not read again (290f r1, MED-3)
+# ---------------------------------------------------------------------------
+
+
+async def _await_hellos(fe: SlackFrontend) -> None:
+    while True:
+        task = fe._hello_task
+        await task
+        if fe._hello_task is task:
+            break
+    await _drain(fe)
+
+
+class TestOneScanAtATime:
+    async def test_two_hellos_in_quick_succession_forward_once(self, fe, forwarded):
+        fe._connected_once = True
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+
+        async def listing(**_kwargs) -> dict:
+            await asyncio.sleep(0)
+            return _bot_dms({"id": NEW_DM, "is_im": True})
+
+        fe._app.client.users_conversations.side_effect = listing
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {NEW_DM: [{"ts": _ts(60), "text": "hello?", "user": STRANGER}]}
+        )
+
+        await fe._on_socket_message(None, {"type": "hello"}, "")
+        await fe._on_socket_message(None, {"type": "hello"}, "")
+        await _await_hellos(fe)
+
+        assert [p["text"] for p in forwarded] == ["hello?"]
+
+    async def test_a_hello_during_a_scan_still_gets_a_scan(self, fe, forwarded):
+        """The second hello does not start a scan of its own while one runs,
+        but one more runs after it: a message that landed after the running
+        scan read its DM is not left behind."""
+        fe._connected_once = True
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}
+        )
+        landed: list[dict] = []
+
+        async def history(*, channel: str, oldest: str = "0", **_kwargs) -> dict:
+            await asyncio.sleep(0)
+            if channel != NEW_DM:
+                return {"messages": []}
+            if not landed:
+                # Read, then the connection drops and comes back; a message
+                # lands in that gap.
+                landed.append({"ts": _ts(0), "text": "in the gap", "user": STRANGER})
+                await fe._on_socket_message(None, {"type": "hello"}, "")
+                return {"messages": []}
+            return {"messages": [m for m in landed if float(m["ts"]) > float(oldest)]}
+
+        fe._app.client.conversations_history.side_effect = history
+
+        await fe._on_socket_message(None, {"type": "hello"}, "")
+        await _await_hellos(fe)
+
+        assert [p["text"] for p in forwarded] == ["in the gap"]
+
+    async def test_an_empty_read_is_not_read_again_after_an_unfinished_pass(
+        self, fe, forwarded
+    ):
+        """One DM's read fails, so the pass does not finish and the marker
+        stays. The DM read empty is read next time from where the first pass
+        began; the failed one from the old floor."""
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._app.client.users_conversations.return_value = _bot_dms(
+            {"id": NEW_DM, "is_im": True}, {"id": BUSY_DM, "is_im": True}
+        )
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {}, fail_once=frozenset({BUSY_DM})
+        )
+
+        before_first = time.time()
+        await fe._catchup()
+        await fe._catchup()
+
+        new_first, new_second = _oldest_read(fe, NEW_DM)
+        assert float(new_first) < before_first
+        assert float(new_second) >= before_first - 1e-3
+        busy_first, busy_second = _oldest_read(fe, BUSY_DM)
+        assert busy_second == busy_first
+
+
+# ---------------------------------------------------------------------------
+# The targets are taken before the first await (290f r1, LOW-5)
+# ---------------------------------------------------------------------------
+
+
+class TestTargetsTakenBeforeTheFirstAwait:
+    async def test_live_follow_up_during_replay_does_not_hide_the_outage_message(
+        self, fe, forwarded
+    ):
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        outage = {"ts": _ts(300), "text": "missed while down", "user": STRANGER}
+        follow_up = {"ts": _ts(5), "text": "follow-up", "user": STRANGER}
+        fe._app.client.conversations_history.side_effect = _slack_history(
+            {KNOWN_DM: [outage, follow_up]}
+        )
+
+        async def live_follow_up() -> None:
+            await fe._ingest_event(
+                {**follow_up, "channel": KNOWN_DM, "channel_type": "im"}
+            )
+            await _drain(fe)
+
+        with patch.object(fe, "_replay_failed_events", live_follow_up):
+            await fe._catchup()
+        await _drain(fe)
+
+        assert [p["text"] for p in forwarded].count("missed while down") == 1
