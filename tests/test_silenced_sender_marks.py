@@ -1177,3 +1177,86 @@ async def test_a_sender_past_the_cap_drops_only_its_own_oldest(caplog):
     assert next(e["ts"] for e in held if e["user"] == LOOPER) == "1790000000.000201"
     assert len([e for e in held if e["user"] == LOOPER]) == GATED_MSG_BACKLOG_MAX
     assert "dropped the oldest (1790000000.000200)" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, Critic r1 MED-1: a Continue replay never empties the backlog.
+# It used to put `$continue` in front of every replayed event, so the replay of
+# an owner's message took the owner-`$continue` branch, which empties
+# `_gated_msgs`: an owner message gated again during the replay was discarded.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+async def test_an_owner_message_gated_during_a_continue_replay_is_not_lost(
+    limit, monkeypatch
+):
+    """The Critic's scenario: twenty silenced gated messages, then one owner
+    gated message ("owner late"). The owner presses Continue. Mid-replay, once
+    the replays have spent the budget, the owner sends "owner live". It must
+    reach the agent or stay held for the next Continue, never vanish.
+
+    `None` is the deployed limit (the Critic's case: the silenced replays used
+    it up, so the live message was gated). Limit 1 keeps the live message
+    gated after the fix too, so the backlog itself is shown to survive."""
+    import re
+
+    from claude_on_the_fly import slack as slack_mod
+
+    if limit is not None:
+        monkeypatch.setattr(slack_mod, "reply_soft_limit", lambda: limit)
+    budget = slack_mod.reply_soft_limit()
+    fe, _ = _commanded(SPEAKER)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = budget
+    serial = iter(range(200, 1000))
+
+    def ts() -> str:
+        return f"1790000000.{next(serial):06d}"
+
+    with patch.object(fe, "_schedule_reply_limit_warning"):
+        for n in range(20):
+            await fe._ingest_event(_event(SILENT, ts(), f"fyi {n}"))
+        await fe._ingest_event(_event(SPEAKER, ts(), "owner late"))
+        fe._on_message.assert_not_awaited()
+        live_ts = ts()
+        calls = 0
+
+        async def agent_turn(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == budget:
+                await fe._ingest_event(_event(SPEAKER, live_ts, "owner live"))
+
+        fe._on_message.side_effect = agent_turn
+        with patch.object(fe, "_charge_turn", wraps=fe._charge_turn) as charge:
+            await fe._on_continue_action(_continue_tap(SPEAKER))
+
+    sent = _dispatched(fe)
+    held = [e.get("text") for e in fe._gated_msgs.get(SESSION, [])]
+    assert sum("owner live" in body for body in sent) + held.count("owner live") == 1
+    assert sum("owner late" in body for body in sent) == 1
+    # Every silenced message ran once, each charged to the thread's budget.
+    for n in range(20):
+        pattern = re.compile(rf"\bfyi {n}\b")
+        assert sum(bool(pattern.search(body)) for body in sent) == 1, n
+    assert charge.call_count == len(sent)
+    assert not any("$continue" in body for body in sent)
+
+
+async def test_a_silenced_reference_withholds_even_when_its_queue_mark_does_not():
+    """Critic r1 LOW-3, fail closed: two marks for one turn, and either one
+    withholds. The queue mark used to overwrite the reference's."""
+    from claude_on_the_fly.slack import _SILENCED_REF_SUFFIX
+
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "question"))
+    message = fe._on_message.await_args.kwargs["message"]
+    assert list(fe._pending_reply_suppressed[SESSION]) == [False]
+
+    await fe.notify_start(SESSION, message=message + _SILENCED_REF_SUFFIX)
+    await fe.send(SESSION, Response(body="the answer"))
+
+    assert fe._in_flight_reply_suppressed[SESSION] is True
+    assert _posts(fe) == []

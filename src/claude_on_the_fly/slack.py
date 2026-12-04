@@ -100,7 +100,8 @@ DEFAULT_REPLY_LIMIT_NOTICE_SECONDS = 0.0
 # and this bounds what one sender can pin on a thread by typing past the gate.
 # Past the cap that sender's own oldest gated message is dropped and never runs;
 # per sender, so a looping bot cannot push anyone else's out (ticket 1db4). Not
-# an operator setting: a card that replays fifty turns is not a resume. The
+# an operator setting: fifty turns from one sender is not a resume, though one
+# card replays up to fifty for each sender in the thread. The
 # mention notice's replay backlog, already kept per person, uses the same cap.
 GATED_MSG_BACKLOG_MAX = 50
 # Ceiling on the debounce above, timed from the first gated message. Somebody
@@ -700,7 +701,7 @@ TAP_HOLD_REASON = "a turn started by a suggestion-button tap"
 # The one line a presser sees, only them, for a press that dispatched nothing.
 PRESS_NOT_COUNTED = {
     "duplicate": "This press was not counted: it repeats an earlier press.",
-    # Unlike the other two, this press did reach the agent: only its record is
+    # Unlike a duplicate, this press did reach the agent: only its record is
     # in doubt (a failed fsync can leave the bytes written).
     "ledger-write-failed": (
         "This press was passed on, but it may not have been recorded."
@@ -2925,7 +2926,7 @@ class SlackFrontend(Frontend):
             "slack %s/%s: reply count reset via continue button", channel, thread_ts
         )
         if gated:
-            await self._replay_gated(channel, gated)
+            await self._replay_gated(session_id, channel, gated)
         # Last, and never fatal: the thread is resumed by this point, and a card
         # that will not go away must not take that back.
         await self._delete_ephemeral(body.get("response_url", ""))
@@ -2967,11 +2968,10 @@ class SlackFrontend(Frontend):
             # typing untagged is often at the limit already, which makes that
             # the common case rather than the corner.
             #
-            # `_replay_gated` resets the same budget by prefixing every replay
-            # with `$continue`, and that prefix is not usable here: its branch
-            # also empties `_gated_msgs`, so borrowing it would make a tap on
-            # this card silently discard the tagged messages the reply card was
-            # still holding.
+            # `_replay_gated` resets the budget the same way. A `$continue`
+            # prefix would not do: its branch also empties `_gated_msgs`, so a
+            # tap on this card would silently discard the tagged messages the
+            # reply card was still holding.
             self._reply_counts[session_id] = 0
             replay = dict(event)
             replay["text"] = f"{mention} {event.get('text') or ''}".strip()
@@ -2992,14 +2992,23 @@ class SlackFrontend(Frontend):
             )
         await self._delete_ephemeral(body.get("response_url", ""))
 
-    async def _replay_gated(self, channel: str, events: list[dict]) -> None:
+    async def _replay_gated(
+        self, session_id: int, channel: str, events: list[dict]
+    ) -> None:
         """Run the messages the gate dropped, as if they had been sent again.
 
         Oldest first, so the backlog reaches the agent in the order it was typed.
 
-        Every replay carries the `$continue` prefix, not only the first. The
-        prefix is what resets the budget, and a backlog longer than the limit
-        would otherwise re-gate its own tail on the way through.
+        The budget is reset before every replay, not only the first, as
+        `_on_replay_action` does: each replay is charged on its way to the
+        agent, and a backlog longer than the limit would otherwise re-gate its
+        own tail. It used to be reset by putting `$continue` in front of each
+        replay, and that prefix is not usable: an owner's replay then took the
+        owner-`$continue` branch, which empties `_gated_msgs`, so a message
+        gated again while the replay ran was thrown away (ticket 1db4, Critic
+        r1 MED-1). The caller already popped the backlog this replay drains, so
+        `_gated_msgs` now holds only what was gated after the press, and that
+        waits for the next Continue.
 
         The stored events are replayed, so the text, the files, the forwards and
         the channel type are the ones the live path saw. The replay goes back
@@ -3011,8 +3020,8 @@ class SlackFrontend(Frontend):
         """
         for event in events:
             ts = str(event.get("ts") or "")
+            self._reply_counts[session_id] = 0
             replay = dict(event)
-            replay["text"] = f"{CONTINUE_COMMAND} {event.get('text') or ''}".strip()
             await self._ingest_event(replay, original_event=event, replayed=True)
             # `_ingest_event` returns nothing whether it ran the message or
             # dropped it, and every drop logs at debug. The ts is marked
@@ -4164,9 +4173,11 @@ class SlackFrontend(Frontend):
                 channel, thread_ts, CONTINUE_COMMAND, sender_id
             )
             # The prefix is still a command word, not something the sender
-            # said: the agent gets the text after it. Every prefix, because the
-            # Continue button replays a gated `$continue <text>` with one more
-            # (ticket 1db4, a4e0 Critic r2 L1).
+            # said: the agent gets the text after it (ticket 1db4, a4e0 Critic
+            # r2 L1). Every prefix, so a repeated one is stripped too. The
+            # Continue button used to add one more on its replay; it adds none
+            # since 1db4 Critic r1 MED-1, and a gated `$continue <text>` comes
+            # back here as typed.
             while stripped == CONTINUE_COMMAND or stripped.startswith(
                 CONTINUE_COMMAND + " "
             ):
@@ -5780,7 +5791,9 @@ class SlackFrontend(Frontend):
         suppressed_queue = self._pending_reply_suppressed.get(chat_id)
         suppress_reply = ref_silenced
         if suppressed_queue is not None and index < len(suppressed_queue):
-            suppress_reply = suppressed_queue[index]
+            # Either mark withholds, as in `route_for`: fail closed when the
+            # two disagree (ticket 1db4, Critic r1 LOW-3).
+            suppress_reply = ref_silenced or suppressed_queue[index]
             del suppressed_queue[index]
         if suppressed_queue is not None and not suppressed_queue:
             self._pending_reply_suppressed.pop(chat_id, None)

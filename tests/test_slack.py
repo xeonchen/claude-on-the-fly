@@ -5934,7 +5934,9 @@ class TestContinueAction:
         )
         # The stored events are what get replayed. The newest one's timestamp
         # names the lock to take off, and the events carry the messages.
-        frontend._replay_gated.assert_awaited_once_with("C1", [self._gated()])
+        frontend._replay_gated.assert_awaited_once_with(
+            session_id, "C1", [self._gated()]
+        )
 
     async def test_tap_replays_the_dropped_message(self, frontend):
         """The button's promise is that the message was not lost."""
@@ -5949,14 +5951,16 @@ class TestContinueAction:
         replay = frontend._ingest_event.await_args.args[0]
         assert replay["channel"] == "C1"
         assert replay["ts"] == "90.0"
-        # The prefix is what a typed `$continue <text>` carries, and the branch
-        # that strips it is also the one that resets the reply budget.
-        assert replay["text"] == f"{CONTINUE_COMMAND} the dropped question"
+        # As typed. A `$continue` prefix used to reset the budget, and its
+        # branch emptied the backlog under a replay that was still running
+        # (ticket 1db4, Critic r1 MED-1).
+        assert replay["text"] == "the dropped question"
+        assert CONTINUE_COMMAND not in replay["text"]
 
     async def test_a_burst_replays_in_the_order_it_was_typed(self, frontend):
-        """A burst is a conversation, and the agent has to see it as one. Every
-        replay carries the prefix, not only the first: otherwise a backlog longer
-        than the limit re-gates its own tail on the way through."""
+        """A burst is a conversation, and the agent has to see it as one. The
+        budget is reset before every replay, not only the first: otherwise a
+        backlog longer than the limit re-gates its own tail on the way through."""
         session_id = _session_key("C1", "t1")
         frontend._gated_msgs[session_id] = [
             self._gated("90.0", "first"),
@@ -5965,7 +5969,14 @@ class TestContinueAction:
         ]
         frontend._app.client.reactions_remove = AsyncMock()
         frontend._delete_ephemeral = AsyncMock()
-        frontend._ingest_event = AsyncMock()
+        seen_budget: list[int] = []
+
+        async def ingest(event, **kwargs):
+            seen_budget.append(frontend._reply_counts.get(session_id, 0))
+            # Each replay spends the whole budget, as a long backlog would.
+            frontend._reply_counts[session_id] = DEFAULT_REPLY_SOFT_LIMIT
+
+        frontend._ingest_event = AsyncMock(side_effect=ingest)
 
         await frontend._on_continue_action(self._tap())
 
@@ -5974,10 +5985,11 @@ class TestContinueAction:
             channel="C1", timestamp="90.2", name=slack_mod.GATED_EMOJI
         )
         assert [c.args[0]["text"] for c in frontend._ingest_event.await_args_list] == [
-            f"{CONTINUE_COMMAND} first",
-            f"{CONTINUE_COMMAND} second",
-            f"{CONTINUE_COMMAND} third",
+            "first",
+            "second",
+            "third",
         ]
+        assert seen_budget == [0, 0, 0]
 
     async def test_any_allowed_person_can_drain_the_thread_backlog(self, frontend):
         """The card is the thread's, not the sender's. There is one notice per
