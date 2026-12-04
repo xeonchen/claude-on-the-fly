@@ -12,15 +12,21 @@ Two parts close that, and each has tests here:
 - a message the direct forward hands over records a catch-up position, whoever
   sent it, so a later outage in that conversation or thread is read back;
 - catch-up also lists the DMs and group DMs the bot is in and reads the ones it
-  holds no position for from the unseen-DM marker: where the last pass that
-  read every DM whole began, or, before any such pass, the newest position on
-  record (never older than the 24 h window).
+  holds no position for from their read-through.
 
-In a DM or group DM, catch-up also reads the replies under any top-level
+A DM's read-through is where catch-up last read it through, and only a span
+catch-up read whole moves it; a live message moves only the position. Every DM
+and DM thread is read from the earlier of the two (never older than the 24 h
+window), so a read that did not happen is not hidden by a live message after
+it. Before any read, the read-through is the newest position on record.
+
+In a DM or group DM, catch-up also reads the replies under each top-level
 message it reads that has replies, so a reply sent while the bridge was down
-is read back even when no thread position was recorded. A reply in a room
-thread with no thread position, or a first mention in a room the bridge holds
-no position for, sent while the bridge is down, is not read back: a known gap.
+under such a message is read back even when no thread position was recorded.
+Not read back, known gaps: a reply in a DM thread with no thread position
+under a root older than where catch-up reads that DM from; a reply in a room
+thread with no thread position; a first mention in a room the bridge holds no
+position for; each sent while the bridge is down.
 
 Every read stops at the moment the scan began; what comes later arrives live.
 A message already handed to the forward is not handed over again.
@@ -45,7 +51,7 @@ import pytest
 from claude_on_the_fly import direct_forward
 from claude_on_the_fly import slack as slack_mod
 from claude_on_the_fly.slack import SlackFrontend
-from claude_on_the_fly.slack_watermarks import SlackWatermarks, UnseenDmMarker
+from claude_on_the_fly.slack_watermarks import DmReadThrough, SlackWatermarks
 
 OWN = "U0SELF"
 STRANGER = "U0STRANGER"  # on no list at all
@@ -900,9 +906,16 @@ class _SlackFake:
     def _now(self) -> str:
         """The current time, never equal to the last one handed out: Slack
         gives each message in a channel its own ts, and three posts in a tight
-        loop can read the same microsecond."""
-        now = max(time.time(), self._last_now + 1e-5)
-        self._last_now = now
+        loop can read the same microsecond.
+
+        It waits for the clock to pass the last one rather than adding to it:
+        a ts pushed ahead of the clock could be later than a scan that starts
+        just after the post, which then left it to the next scan and made the
+        cap tests fail now and then."""
+        now = time.time()
+        while float(f"{now:.6f}") <= self._last_now:
+            now = time.time()
+        self._last_now = float(f"{now:.6f}")
         return f"{now:.6f}"
 
     def post(
@@ -1024,8 +1037,8 @@ def _texts(forwarded: list[dict]) -> list[str]:
 class TestKnownDmReadNotFinished:
     """A known DM whose read failed or was capped, and which later holds no
     position (aged past the window, or evicted before a restart), is read from
-    the unseen-DM marker. The marker must not have moved past its missed
-    message."""
+    its read-through (the "marker" in these tests), which must not have moved
+    past its missed message."""
 
     def _setup(self, fe: SlackFrontend) -> _SlackFake:
         fake = _SlackFake()
@@ -1162,8 +1175,12 @@ class TestDmThreadReplies:
         assert "and the next step?" in fe._on_message.await_args.args[1]
 
     async def test_the_cap_bounds_the_replies(self, fe, forwarded, monkeypatch):
-        """Replies count against the same cap, and the next scan carries on
-        from the last reply read."""
+        """Replies count against the same cap, and the next scans carry on
+        from the last reply read. The root whose replies the cap cut short is
+        read again (forwarded once), so the DM is never read through past a
+        root with unread replies; that re-read takes one message of the next
+        scan's budget, so with a cap of two the last reply is read a scan
+        later."""
         monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
         fake = _SlackFake()
         fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}]
@@ -1182,6 +1199,9 @@ class TestDmThreadReplies:
 
         await _hello(fe)
         assert sorted(_texts(forwarded)) == ["first", "reply 0"]
+
+        await _hello(fe)
+        assert sorted(_texts(forwarded)) == ["first", "reply 0", "reply 1"]
 
         await _hello(fe)
         assert sorted(_texts(forwarded)) == ["first", "reply 0", "reply 1", "reply 2"]
@@ -1414,10 +1434,208 @@ class TestSeedNotWritten:
         # The marker cannot be written; the listing fails, so the pass is
         # short, while the known DM's read moves the newest position on disk
         # past the unseen DM's message.
-        with patch.object(UnseenDmMarker, "_save", lambda self: False):
+        with patch.object(DmReadThrough, "_save", lambda self: False):
             await _hello(fe)
         assert _texts(forwarded) == ["known dm news"]
 
         await _hello(_restart(fake))
 
         assert _texts(forwarded) == ["known dm news", "missed while down"]
+
+
+# ---------------------------------------------------------------------------
+# A live message is not a catch-up read (review round 3, HIGH-1 and LOW-5)
+# ---------------------------------------------------------------------------
+
+
+async def _live(
+    fe: SlackFrontend, fake: _SlackFake, channel: str, text: str, sender: str
+) -> dict:
+    """A message delivered live, after the connection came back."""
+    msg = fake.post(channel, text, sender)
+    await fe._ingest_event({**msg, "channel": channel, "channel_type": "im"})
+    await _drain(fe)
+    return msg
+
+
+def _assert_once_each(
+    fe: SlackFrontend,
+    forwarded: list[dict],
+    sender: str,
+    *texts: str,
+    strangers: tuple[str, ...] = (),
+) -> None:
+    """Each of `texts` (from `sender`) and `strangers` forwarded exactly once;
+    an allowed sender's each started exactly one turn, a stranger's none."""
+    assert sorted(_texts(forwarded)) == sorted([*texts, *strangers])
+    turns = [call.args[1] for call in fe._on_message.await_args_list]
+    if sender == ALLOWED:
+        assert len(turns) == len(texts)
+        for text in texts:
+            assert sum(text in turn for turn in turns) == 1, text
+    else:
+        assert turns == []
+
+
+class TestLiveMessageIsNotACatchupRead:
+    """One position per conversation meant both "seen live up to here" and
+    "catch-up read through here". When a scan's read of a DM did not happen
+    (its fetch failed, the DM listing failed, or the cap stopped the scan) and
+    a live message then landed in that DM, the live message moved the
+    position past the message the outage missed, and the next scan read from
+    there: the outage message was never read. A DM's read-through now moves
+    only by catch-up reads, and a DM is read from the earlier of the two."""
+
+    def _fake(self, fe: SlackFrontend) -> _SlackFake:
+        fake = _SlackFake()
+        fake.dms = [
+            {"id": KNOWN_DM, "is_im": True},
+            {"id": BUSY_DM, "is_im": True},
+            {"id": NEW_DM, "is_im": True},
+        ]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        return fake
+
+    @pytest.mark.parametrize("sender", [STRANGER, ALLOWED])
+    @pytest.mark.parametrize("short", ["fetch", "listing", "cap"])
+    async def test_unseen_dm(self, fe, forwarded, monkeypatch, short, sender):
+        fake = self._fake(fe)
+        await _hello(fe)  # a pass that reads every DM whole
+        busy = []
+        if short == "cap":
+            busy = [fake.post(BUSY_DM, f"busy {i}", STRANGER)["text"] for i in range(3)]
+            monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        fake.post(NEW_DM, "sent while down", sender)
+        if short == "fetch":
+            fake.fail_once.add(NEW_DM)
+        elif short == "listing":
+            fake.fail_once.add("listing")
+        await _hello(fe)  # the read of the DM with no position does not happen
+        assert "sent while down" not in _texts(forwarded)
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 500)
+
+        await _live(fe, fake, NEW_DM, "sent live", sender)
+        assert NEW_DM in fe._active_channels  # the live message gave it one
+        await _hello(fe)
+
+        _assert_once_each(
+            fe,
+            forwarded,
+            sender,
+            "sent while down",
+            "sent live",
+            strangers=tuple(busy),
+        )
+
+    @pytest.mark.parametrize("sender", [STRANGER, ALLOWED])
+    @pytest.mark.parametrize("short", ["fetch", "cap"])
+    async def test_known_dm(self, fe, forwarded, monkeypatch, short, sender):
+        fake = self._fake(fe)
+        await _hello(fe)
+        if short == "cap":
+            missed = [
+                fake.post(KNOWN_DM, f"missed {i}", sender)["text"] for i in range(3)
+            ]
+            monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        else:
+            missed = [fake.post(KNOWN_DM, "sent while down", sender)["text"]]
+            fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)  # the known DM's read fails, or the cap stops it
+        assert missed[-1] not in _texts(forwarded)
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 500)
+
+        live = await _live(fe, fake, KNOWN_DM, "sent live", sender)
+        assert fe._active_channels[KNOWN_DM] == live["ts"]
+        await _hello(fe)
+
+        _assert_once_each(fe, forwarded, sender, *missed, "sent live")
+
+    @pytest.mark.parametrize("sender", [STRANGER, ALLOWED])
+    @pytest.mark.parametrize("dm", [KNOWN_DM, NEW_DM])
+    async def test_first_scan_raises_before_reaching_the_dm(
+        self, fe, forwarded, dm, sender
+    ):
+        """LOW-5. The first scan sets its start and then raises; a hello came
+        meanwhile, so a follow-up runs from where the failed scan began. A live
+        message in a DM the failed scan never reached moved its position past
+        the outage message, which is older than that start."""
+        fake = self._fake(fe)
+        fe._connected_once = True
+        await _hello(fe)
+        fake.post(dm, "sent while down", sender)
+        raised: list[bool] = []
+        real_replay = fe._replay_failed_events
+
+        async def replay_then_raise() -> None:
+            if raised:
+                await real_replay()
+                return
+            raised.append(True)
+            await _live(fe, fake, dm, "sent live", sender)
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            raise RuntimeError("scan failed")
+
+        with patch.object(fe, "_replay_failed_events", replay_then_raise):
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            await _await_hellos(fe)
+
+        assert raised == [True]
+        _assert_once_each(fe, forwarded, sender, "sent while down", "sent live")
+
+
+class TestGatedMessageNotRunByARead:
+    """A DM is now read again from its read-through, live messages since
+    included. A message the reply limit gated is never marked processed (the
+    Continue button replays it), so the processed-event ledger does not stop
+    that re-read. Before the read-through, its position moved past it, so a
+    reconnect did not gate it and post the notice again, and a restart did not
+    run it without Continue; the re-read must not either."""
+
+    async def _gate_one(self, fe: SlackFrontend) -> _SlackFake:
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        await _hello(fe)  # a pass that reads every DM whole
+        with (
+            patch.object(slack_mod, "reply_soft_limit", lambda: 0),
+            patch.object(slack_mod, "reply_limit_notice_seconds", lambda: 3600.0),
+        ):
+            await _live(fe, fake, KNOWN_DM, "over the limit", ALLOWED)
+        fe._on_message.assert_not_awaited()  # gated, not run
+        assert fe._gated_msgs
+        return fake
+
+    @staticmethod
+    def _stop_notices(fe: SlackFrontend) -> None:
+        for task in fe._gate_notices.values():
+            task.cancel()
+
+    async def test_restart_does_not_run_it(self, fe, forwarded):
+        fake = await self._gate_one(fe)
+        self._stop_notices(fe)
+
+        restarted = _restart(fake)
+        await _hello(restarted)
+
+        restarted._on_message.assert_not_awaited()
+
+    async def test_reconnect_does_not_gate_it_again(self, fe, forwarded):
+        await self._gate_one(fe)
+        gated: list[str] = []
+        real = fe._mark_gated
+
+        async def spy(session_id: int, event: dict) -> None:
+            gated.append(event.get("ts", ""))
+            await real(session_id, event)
+
+        with (
+            patch.object(slack_mod, "reply_soft_limit", lambda: 0),
+            patch.object(fe, "_mark_gated", spy),
+        ):
+            await _hello(fe)
+        self._stop_notices(fe)
+
+        assert gated == []
+        fe._on_message.assert_not_awaited()
