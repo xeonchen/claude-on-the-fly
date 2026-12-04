@@ -154,14 +154,14 @@ class SlackWatermarks:
 
     @property
     def unseen_seed(self) -> str | None:
-        """The unseen-DM marker's first value, kept here only when the marker's
-        own file could not be written; None otherwise."""
+        """The DM read-through's first `through`, kept here only when that
+        file could not be written; None otherwise."""
         return self._unseen_seed
 
     def keep_unseen_seed(self, ts: str) -> None:
-        """Keep the unseen-DM marker's first value in this file too.
+        """Keep the DM read-through's first `through` in this file too.
 
-        Called when the marker's own file could not be written. Without it, a
+        Called when its own file (`DmReadThrough`) could not be written. Without it, a
         restart finds no marker and seeds it again from `newest()`, which this
         file may by then hold past a message no pass read. Every later write of
         this file carries it, so a position written past it carries it too.
@@ -175,9 +175,9 @@ class SlackWatermarks:
     def newest(self) -> str | None:
         """The latest timestamp on record, whatever its age, or None when empty.
 
-        Seeds the unseen-DM marker the first time there is none (see
-        `UnseenDmMarker`); from then on that marker, not this, is where a DM
-        with no position is read from.
+        Seeds the DM read-through the first time there is none (see
+        `DmReadThrough`); from then on that, not this, is where a DM with no
+        position is read from.
         """
         newest: str | None = None
         newest_time = 0.0
@@ -217,28 +217,41 @@ class SlackWatermarks:
             logger.warning("slack watermarks: could not write %s: %s", self._path, exc)
 
 
-class UnseenDmMarker:
-    """How far catch-up has read the bot's DMs that hold no position.
+def _dm_key(channel: str, thread_ts: str = "") -> str:
+    """One DM's (or one DM thread's) key in `DmReadThrough`'s file. A Slack
+    conversation id holds no "/"."""
+    return f"{channel}/{thread_ts}" if thread_ts else channel
 
-    A DM or group DM gets a position only once the bridge has seen a message in
-    it, so catch-up lists the bot's DMs and reads the ones with none from a
-    floor (ticket 290f). This file holds that floor. `through` moves forward
-    only when a pass read every DM and group DM whole, with no listing failure,
-    no read failure and no cap: the ones with no position, and the ones it
-    holds a position for too. A DM whose read stops short and which later
-    holds no position (aged out, or evicted before a restart) is read from
-    here, so this must not have moved past what that read missed. A pass that
-    stops short leaves it where it was, so the next pass reads the same span
-    again instead of losing it; `lower` takes it back further for a known DM
-    whose position is older still.
 
-    `dms` serves a pass that stopped short: a DM read whole in it is read next
-    time from where that pass began, not from the old floor again. A finished
-    pass clears it, so it holds at most the bot's DMs, and only between an
-    unfinished pass and the next finished one.
+class DmReadThrough:
+    """How far catch-up has read each of the bot's DMs and group DMs.
 
+    A position (`SlackWatermarks`) means "seen up to here", and a live message
+    moves it. That is not "read up to here": after a scan whose read of a DM
+    did not happen (its fetch failed, the DM listing failed, or the cap
+    stopped the scan), a live message in that DM moved its position past the
+    message the outage missed, and every later scan read from there (ticket
+    290f, three review rounds). So for DMs and group DMs, and for the threads
+    in them, catch-up keeps this second value, and reads each from the earlier
+    of the two. Only catch-up moves it, and only for a span it read whole.
+    Rooms keep positions alone.
+
+    `through` is where every DM was read through: it moves only when one scan
+    read every DM and DM thread it holds a position for, and every DM the
+    bot is in that holds none, whole, with no listing failure, no read failure
+    and no cap. `dms` holds a DM's (or a DM thread's) own value where it
+    differs, and it wins over `through`: a span one scan read whole while
+    another DM's read stopped short (later than `through`), the oldest message
+    a short read had read through, or, when `through` was first set, a DM
+    position older than it (earlier than `through`). A finished pass clears
+    `dms`, so it holds at most one entry per DM and DM thread the bot holds a
+    position for or is in, and only between a pass that stopped short and the
+    next one that finishes.
+
+    The file name (`slack.unseen_dms.json`) is from when this held the floor
+    for DMs with no position only; the keys `through` and `dms` are as then.
     Kept apart from `SlackWatermarks` on purpose: that file is capped at 100
-    entries, and an entry per DM read would push real positions out of it.
+    entries, and an entry per DM would push real positions out of it.
     """
 
     def __init__(self, path: Path) -> None:
@@ -254,76 +267,74 @@ class UnseenDmMarker:
             return
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning(
-                "slack unseen-DM marker: ignoring unreadable %s: %s", self._path, exc
+                "slack DM read-through: ignoring unreadable %s: %s", self._path, exc
             )
             return
         if not isinstance(raw, dict):
-            logger.warning("slack unseen-DM marker: ignoring malformed %s", self._path)
+            logger.warning("slack DM read-through: ignoring malformed %s", self._path)
             return
         through = raw.get("through")
         if isinstance(through, str) and _event_time(through) is not None:
             self._through = through
         dms = raw.get("dms")
         if isinstance(dms, dict):
-            for channel, ts in dms.items():
+            for key, ts in dms.items():
                 if (
-                    isinstance(channel, str)
-                    and channel
+                    isinstance(key, str)
+                    and key
                     and isinstance(ts, str)
                     and _event_time(ts) is not None
                 ):
-                    self._dms[channel] = ts
+                    self._dms[key] = ts
 
     @property
     def through(self) -> str | None:
-        """Where every DM with no position was last read through, or None."""
+        """Where every DM was last read through, or None before any scan."""
         return self._through
 
-    def floor(self, channel: str) -> str | None:
-        """The later of `through` and this DM's own read-through, or None."""
-        candidates = [ts for ts in (self._through, self._dms.get(channel)) if ts]
-        if not candidates:
-            return None
-        return max(candidates, key=lambda ts: _event_time(ts) or 0)
+    def floor(self, channel: str, thread_ts: str = "") -> str | None:
+        """Where this DM (or DM thread) was read through: its own value when it
+        has one, otherwise `through`; None before any scan."""
+        return self._dms.get(_dm_key(channel, thread_ts), self._through)
 
-    def seed(self, ts: str) -> bool:
+    def seed(self, ts: str, held: dict[tuple[str, str], str]) -> bool:
         """Set `through` when none is on record yet; never moves an existing one.
 
-        Returns False only when it set `through` and could not write it.
+        `held` maps each DM (or DM thread) position, as (channel, thread_ts),
+        to its timestamp. One older than `ts` is not read through `ts`, so it
+        keeps its own value. Returns False only when it set `through` and
+        could not write it.
         """
         if self._through is not None or _event_time(ts) is None:
             return True
         self._through = ts
+        ts_time = _event_time(ts) or 0
+        for (channel, thread_ts), position in held.items():
+            position_time = _event_time(position)
+            if position_time is not None and position_time < ts_time:
+                self._dms[_dm_key(channel, thread_ts)] = position
         return self._save()
 
-    def lower(self, ts: str) -> None:
-        """Move `through` back to `ts` when it is newer; never forward.
-
-        For a DM read from a position that stopped short: should that position
-        later be gone, the DM is read from here, which must not be past what
-        the read missed.
-        """
-        ts_time = _event_time(ts)
-        if ts_time is None or self._through is None:
-            return
-        if (_event_time(self._through) or 0) <= ts_time:
-            return
-        self._through = ts
-        self._save()
-
-    def mark_dm(self, channel: str, ts: str) -> None:
-        """One DM read whole through `ts`, in a pass that may not finish."""
-        ts_time = _event_time(ts)
-        if not channel or ts_time is None:
-            return
-        current = self._dms.get(channel)
-        if current is not None and (_event_time(current) or 0) >= ts_time:
-            return
-        self._dms[channel] = ts
-        self._save()
+    def mark(self, reads: list[tuple[str, str, str]]) -> None:
+        """DMs (or DM threads) read whole through a timestamp, as
+        (channel, thread_ts, ts), in a pass that did not finish. Each moves
+        forward only: the read began no later than its floor."""
+        changed = False
+        for channel, thread_ts, ts in reads:
+            ts_time = _event_time(ts)
+            if not channel or ts_time is None:
+                continue
+            current = self.floor(channel, thread_ts)
+            if current is not None and (_event_time(current) or 0) >= ts_time:
+                continue
+            self._dms[_dm_key(channel, thread_ts)] = ts
+            changed = True
+        if changed:
+            self._save()
 
     def complete(self, ts: str) -> None:
-        """A pass read every DM with no position: move `through` up to `ts`."""
+        """A pass read every DM whole through `ts`: `through` moves up to it,
+        and every DM's own value at or before it is dropped."""
         ts_time = _event_time(ts)
         if ts_time is None:
             return
@@ -331,8 +342,8 @@ class UnseenDmMarker:
             self._through = ts
         through_time = _event_time(self._through) or 0
         self._dms = {
-            channel: own
-            for channel, own in self._dms.items()
+            key: own
+            for key, own in self._dms.items()
             if (_event_time(own) or 0) > through_time
         }
         self._save()
@@ -346,7 +357,7 @@ class UnseenDmMarker:
             tmp.replace(self._path)
         except OSError as exc:
             logger.warning(
-                "slack unseen-DM marker: could not write %s: %s", self._path, exc
+                "slack DM read-through: could not write %s: %s", self._path, exc
             )
             return False
         return True
