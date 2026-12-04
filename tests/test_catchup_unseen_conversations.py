@@ -12,8 +12,18 @@ Two parts close that, and each has tests here:
 - a message the direct forward hands over records a catch-up position, whoever
   sent it, so a later outage in that conversation or thread is read back;
 - catch-up also lists the DMs and group DMs the bot is in and reads the ones it
-  holds no position for, from the newest position it has on record (never
-  older than the 24 h window).
+  holds no position for from the unseen-DM marker: where the last pass that
+  read every DM whole began, or, before any such pass, the newest position on
+  record (never older than the 24 h window).
+
+In a DM or group DM, catch-up also reads the replies under any top-level
+message it reads that has replies, so a reply sent while the bridge was down
+is read back even when no thread position was recorded. A reply in a room
+thread with no thread position, or a first mention in a room the bridge holds
+no position for, sent while the bridge is down, is not read back: a known gap.
+
+Every read stops at the moment the scan began; what comes later arrives live.
+A message already handed to the forward is not handed over again.
 
 Neither admits the sender: the replayed message still meets the sender filters,
 so a skipped sender gets no turn, no reply and no post.
@@ -24,6 +34,9 @@ Every id and timestamp here is a placeholder.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import logging
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,7 +45,7 @@ import pytest
 from claude_on_the_fly import direct_forward
 from claude_on_the_fly import slack as slack_mod
 from claude_on_the_fly.slack import SlackFrontend
-from claude_on_the_fly.slack_watermarks import SlackWatermarks
+from claude_on_the_fly.slack_watermarks import SlackWatermarks, UnseenDmMarker
 
 OWN = "U0SELF"
 STRANGER = "U0STRANGER"  # on no list at all
@@ -672,7 +685,8 @@ class TestUnfinishedUnseenPass:
         await fe._catchup()
         fe._app.client.conversations_history.assert_not_awaited()
 
-        missed = {"ts": _ts(-1), "text": "after the first scan", "user": STRANGER}
+        # Sent between the two scans: a read stops where its scan began.
+        missed = {"ts": _ts(0), "text": "after the first scan", "user": STRANGER}
         fe._app.client.conversations_history.side_effect = _slack_history(
             {NEW_DM: [missed]}
         )
@@ -856,4 +870,462 @@ class TestTargetsTakenBeforeTheFirstAwait:
             await fe._catchup()
         await _drain(fe)
 
-        assert [p["text"] for p in forwarded].count("missed while down") == 1
+        # The whole list, so a second forward of the follow-up shows too.
+        assert [p["text"] for p in forwarded] == ["follow-up", "missed while down"]
+
+
+# ---------------------------------------------------------------------------
+# A Slack fake that models oldest, latest, reply_count and latest_reply
+# ---------------------------------------------------------------------------
+
+
+class _SlackFake:
+    """History, replies and the bot's DM listing, as Slack answers them.
+
+    History returns the top-level messages after `oldest` (and before `latest`
+    when given), newest first; a root with replies carries `thread_ts`,
+    `reply_count` and `latest_reply` as of now. Replies returns the root, then
+    its replies after `oldest` (and before `latest`), oldest first. A key in
+    `fail_once` raises on its first call only: a channel for history, a
+    (channel, root ts) pair for replies, "listing" for the DM listing.
+    """
+
+    def __init__(self) -> None:
+        self.by_channel: dict[str, list[dict]] = {}
+        self.dms: list[dict] = []
+        self.fail_once: set = set()
+        self._failed: set = set()
+        self._last_now = 0.0
+
+    def _now(self) -> str:
+        """The current time, never equal to the last one handed out: Slack
+        gives each message in a channel its own ts, and three posts in a tight
+        loop can read the same microsecond."""
+        now = max(time.time(), self._last_now + 1e-5)
+        self._last_now = now
+        return f"{now:.6f}"
+
+    def post(
+        self,
+        channel: str,
+        text: str,
+        user: str,
+        *,
+        ts: str = "",
+        thread_ts: str = "",
+        **extra,
+    ) -> dict:
+        msg = {"ts": ts or self._now(), "text": text, "user": user, **extra}
+        if thread_ts:
+            msg["thread_ts"] = thread_ts
+        self.by_channel.setdefault(channel, []).append(msg)
+        return msg
+
+    def _maybe_fail(self, key: object) -> None:
+        if key in self.fail_once and key not in self._failed:
+            self._failed.add(key)
+            raise Exception("network")
+
+    @staticmethod
+    def _inside(ts: str, oldest: str, latest: str | None) -> bool:
+        if float(ts) <= float(oldest):
+            return False
+        return latest is None or float(ts) < float(latest)
+
+    async def history(
+        self, *, channel: str, oldest: str = "0", latest: str | None = None, **_kwargs
+    ) -> dict:
+        await asyncio.sleep(0)
+        self._maybe_fail(channel)
+        rows = self.by_channel.get(channel, [])
+        top = []
+        for msg in rows:
+            if msg.get("thread_ts", msg["ts"]) != msg["ts"]:
+                continue
+            if not self._inside(msg["ts"], oldest, latest):
+                continue
+            row = dict(msg)
+            replies = [
+                r["ts"]
+                for r in rows
+                if r.get("thread_ts") == msg["ts"] and r["ts"] != msg["ts"]
+            ]
+            if replies:
+                row["thread_ts"] = msg["ts"]
+                row["reply_count"] = len(replies)
+                row["latest_reply"] = max(replies, key=float)
+            top.append(row)
+        return {"messages": sorted(top, key=lambda m: float(m["ts"]), reverse=True)}
+
+    async def replies(
+        self,
+        *,
+        channel: str,
+        ts: str,
+        oldest: str = "0",
+        latest: str | None = None,
+        **_kwargs,
+    ) -> dict:
+        await asyncio.sleep(0)
+        self._maybe_fail((channel, ts))
+        rows = self.by_channel.get(channel, [])
+        root = [dict(m) for m in rows if m["ts"] == ts]
+        under = sorted(
+            (
+                dict(r)
+                for r in rows
+                if r.get("thread_ts") == ts
+                and r["ts"] != ts
+                and self._inside(r["ts"], oldest, latest)
+            ),
+            key=lambda m: float(m["ts"]),
+        )
+        return {"messages": root + under}
+
+    async def listing(self, **_kwargs) -> dict:
+        await asyncio.sleep(0)
+        self._maybe_fail("listing")
+        return _bot_dms(*self.dms)
+
+
+def _wire(fe: SlackFrontend, fake: _SlackFake) -> None:
+    fe._app.client.conversations_history.side_effect = fake.history
+    fe._app.client.conversations_replies.side_effect = fake.replies
+    fe._app.client.users_conversations.side_effect = fake.listing
+
+
+def _restart(fake: _SlackFake) -> SlackFrontend:
+    restarted = _make()
+    _wire(restarted, fake)
+    return restarted
+
+
+def _evict_every_position() -> None:
+    """What a restart finds once newer conversations pushed these out of the
+    100-entry store."""
+    path = slack_mod.DATA_DIR / "state" / "slack.watermarks.json"
+    path.write_text(json.dumps({"channels": []}), encoding="utf-8")
+
+
+async def _hello(fe: SlackFrontend) -> None:
+    await fe._on_hello({}, None)
+    await _drain(fe)
+
+
+def _texts(forwarded: list[dict]) -> list[str]:
+    return [p["text"] for p in forwarded]
+
+
+# ---------------------------------------------------------------------------
+# The marker waits for the known DMs too (review round 2, MED-1)
+# ---------------------------------------------------------------------------
+
+
+class TestKnownDmReadNotFinished:
+    """A known DM whose read failed or was capped, and which later holds no
+    position (aged past the window, or evicted before a restart), is read from
+    the unseen-DM marker. The marker must not have moved past its missed
+    message."""
+
+    def _setup(self, fe: SlackFrontend) -> _SlackFake:
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        return fake
+
+    async def test_failed_read_then_evicted_before_a_restart(self, fe, forwarded):
+        fake = self._setup(fe)
+        await _hello(fe)  # a pass that reads everything: the marker moves
+        fake.post(KNOWN_DM, "missed while down", STRANGER)
+        fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)  # a reconnect whose read of the known DM fails
+        assert forwarded == []
+
+        _evict_every_position()
+        await _hello(_restart(fake))
+
+        assert _texts(forwarded) == ["missed while down"]
+
+    async def test_failed_read_then_aged_out(self, fe, forwarded):
+        fake = self._setup(fe)
+        await _hello(fe)
+        fake.post(KNOWN_DM, "missed while down", STRANGER)
+        fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)
+        assert forwarded == []
+
+        fe._active_channels[KNOWN_DM] = _ts(25 * 3600)
+        await _hello(fe)
+
+        assert _texts(forwarded) == ["missed while down"]
+
+    async def test_capped_read_then_aged_out(self, fe, forwarded, monkeypatch):
+        fake = self._setup(fe)
+        await _hello(fe)
+        for i in range(3):
+            fake.post(KNOWN_DM, f"missed {i}", STRANGER)
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        await _hello(fe)
+        assert sorted(_texts(forwarded)) == ["missed 0", "missed 1"]
+
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 500)
+        fe._active_channels[KNOWN_DM] = _ts(25 * 3600)
+        await _hello(fe)
+
+        assert sorted(_texts(forwarded)) == ["missed 0", "missed 1", "missed 2"]
+
+    async def test_first_pass_seeded_past_the_missed_message(self, fe, forwarded):
+        """The first pass after an upgrade seeds the marker from the newest
+        position, which a room can hold past the known DM's missed message."""
+        fake = self._setup(fe)
+        fe._record_watermark(ROOM, _ts(100), "channel")
+        fake.post(KNOWN_DM, "missed while down", STRANGER, ts=_ts(300))
+        fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)
+        assert forwarded == []
+
+        fe._active_channels[KNOWN_DM] = _ts(25 * 3600)
+        await _hello(fe)
+
+        assert _texts(forwarded) == ["missed while down"]
+
+
+# ---------------------------------------------------------------------------
+# Replies in a DM with no thread position (review round 2, MED-2)
+# ---------------------------------------------------------------------------
+
+
+class TestDmThreadReplies:
+    @pytest.mark.parametrize("dm", [NEW_DM, KNOWN_DM])
+    async def test_root_and_reply_sent_in_one_outage(self, fe, forwarded, dm):
+        """(a) Both sent while the bridge was down: one scan reads both."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        root = fake.post(dm, "first", STRANGER, ts=_ts(300))
+        fake.post(
+            dm,
+            "under it",
+            STRANGER,
+            ts=_ts(200),
+            thread_ts=root["ts"],
+            parent_user_id=STRANGER,
+        )
+
+        await _hello(fe)
+
+        assert sorted(_texts(forwarded)) == ["first", "under it"]
+
+    async def test_mention_under_a_bot_post_no_forward_recorded(self, fe, forwarded):
+        """(b) The root is the bot's own post, made by another process, so no
+        forward recorded its thread; the root is inside the read window."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        post = fake.post(KNOWN_DM, "job done", OWN, ts=_ts(400), bot_id="B0SELF")
+        fake.post(
+            KNOWN_DM,
+            f"<@{OWN}> one more thing",
+            STRANGER,
+            ts=_ts(200),
+            thread_ts=post["ts"],
+            parent_user_id=OWN,
+        )
+
+        await _hello(fe)
+
+        assert _texts(forwarded) == [f"<@{OWN}> one more thing"]
+        fe._on_message.assert_not_awaited()
+
+    async def test_allowed_reply_under_a_bot_post_gets_its_turn(self, fe, forwarded):
+        """(b) The same reply from an allowed sender runs its turn."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        post = fake.post(KNOWN_DM, "job done", OWN, ts=_ts(400), bot_id="B0SELF")
+        fake.post(
+            KNOWN_DM,
+            "and the next step?",
+            ALLOWED,
+            ts=_ts(200),
+            thread_ts=post["ts"],
+            parent_user_id=OWN,
+        )
+
+        await _hello(fe)
+
+        fe._on_message.assert_awaited_once()
+        assert "and the next step?" in fe._on_message.await_args.args[1]
+
+    async def test_the_cap_bounds_the_replies(self, fe, forwarded, monkeypatch):
+        """Replies count against the same cap, and the next scan carries on
+        from the last reply read."""
+        monkeypatch.setattr(slack_mod, "MAX_CATCHUP_MESSAGES", 2)
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        root = fake.post(NEW_DM, "first", STRANGER, ts=_ts(400))
+        for i in range(3):
+            fake.post(
+                NEW_DM,
+                f"reply {i}",
+                STRANGER,
+                ts=_ts(300 - i),
+                thread_ts=root["ts"],
+                parent_user_id=STRANGER,
+            )
+
+        await _hello(fe)
+        assert sorted(_texts(forwarded)) == ["first", "reply 0"]
+
+        await _hello(fe)
+        assert sorted(_texts(forwarded)) == ["first", "reply 0", "reply 1", "reply 2"]
+
+    async def test_a_thread_already_held_is_read_once(self, fe, forwarded):
+        """A root whose thread has its own position is left to that position."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        post = fake.post(KNOWN_DM, "job done", OWN, ts=_ts(400), bot_id="B0SELF")
+        fe._record_watermark(KNOWN_DM, _ts(350), "im", thread_ts=post["ts"])
+        fake.post(
+            KNOWN_DM,
+            f"<@{OWN}> one more thing",
+            STRANGER,
+            ts=_ts(200),
+            thread_ts=post["ts"],
+            parent_user_id=OWN,
+        )
+
+        await _hello(fe)
+
+        assert _texts(forwarded) == [f"<@{OWN}> one more thing"]
+        reads = [
+            c
+            for c in fe._app.client.conversations_replies.await_args_list
+            if c.kwargs["ts"] == post["ts"]
+        ]
+        assert len(reads) == 1
+
+
+# ---------------------------------------------------------------------------
+# Nothing is forwarded twice (review round 2, MED-3)
+# ---------------------------------------------------------------------------
+
+
+class TestForwardedOnce:
+    async def test_live_message_after_the_scan_began_is_read_once(self, fe, forwarded):
+        """(i) A live message lands in a DM after the scan began and before
+        the scan reads that DM: the read stops where the scan began."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fake.post(KNOWN_DM, "missed while down", STRANGER, ts=_ts(300))
+        ingested: list[tuple[str, bool]] = []
+        live_ts: list[str] = []
+        real_ingest = fe._ingest_event
+
+        async def spy(event: dict, **kwargs) -> None:
+            ingested.append((event.get("ts", ""), kwargs.get("replayed", False)))
+            await real_ingest(event, **kwargs)
+
+        async def live_meanwhile() -> None:
+            live = fake.post(KNOWN_DM, "sent live", STRANGER)
+            live_ts.append(live["ts"])
+            await fe._ingest_event({**live, "channel": KNOWN_DM, "channel_type": "im"})
+            await _drain(fe)
+
+        with (
+            patch.object(fe, "_ingest_event", spy),
+            patch.object(fe, "_replay_failed_events", live_meanwhile),
+        ):
+            await fe._catchup()
+        await _drain(fe)
+
+        assert _texts(forwarded) == ["sent live", "missed while down"]
+        assert [replayed for ts, replayed in ingested if ts == live_ts[0]] == [False]
+
+    async def test_restart_with_eviction_forwards_once(self, fe, forwarded):
+        """(ii) A DM evicted from the store before a restart is read from the
+        marker again; what was forwarded live is not handed over twice."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        await _hello(fe)
+        live = fake.post(KNOWN_DM, "sent live", STRANGER)
+        await fe._ingest_event({**live, "channel": KNOWN_DM, "channel_type": "im"})
+        await _drain(fe)
+
+        _evict_every_position()
+        await _hello(_restart(fake))
+
+        assert _texts(forwarded) == ["sent live"]
+
+
+# ---------------------------------------------------------------------------
+# A failed scan and a failed follow-up are both logged (review round 2, LOW-1)
+# ---------------------------------------------------------------------------
+
+
+class TestRunHelloErrors:
+    async def test_first_error_logged_and_rescan_kept(self, fe, caplog):
+        scans: list[str] = []
+
+        async def first_scan(_message, _say) -> None:
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            raise RuntimeError("first scan failed")
+
+        async def follow_up() -> None:
+            scans.append("scan")
+            if len(scans) == 1:
+                await fe._on_socket_message(None, {"type": "hello"}, "")
+                raise RuntimeError("follow-up failed")
+
+        with (
+            patch.object(fe, "_on_hello", first_scan),
+            patch.object(fe, "_catchup", follow_up),
+            caplog.at_level(logging.ERROR, logger="claude_on_the_fly.slack"),
+        ):
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            with contextlib.suppress(Exception):
+                await fe._hello_task
+            await asyncio.sleep(0)
+
+        assert scans == ["scan", "scan"]
+        assert "first scan failed" in caplog.text
+        assert "follow-up failed" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# A seed that could not be written is not re-seeded newer (review round 2, LOW-2)
+# ---------------------------------------------------------------------------
+
+
+class TestSeedNotWritten:
+    async def test_restart_reads_from_the_first_seed(self, fe, forwarded):
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}, {"id": NEW_DM, "is_im": True}]
+        fake.fail_once.add("listing")
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fake.post(NEW_DM, "missed while down", STRANGER, ts=_ts(400))
+        fake.post(KNOWN_DM, "known dm news", STRANGER, ts=_ts(200))
+
+        # The marker cannot be written; the listing fails, so the pass is
+        # short, while the known DM's read moves the newest position on disk
+        # past the unseen DM's message.
+        with patch.object(UnseenDmMarker, "_save", lambda self: False):
+            await _hello(fe)
+        assert _texts(forwarded) == ["known dm news"]
+
+        await _hello(_restart(fake))
+
+        assert _texts(forwarded) == ["known dm news", "missed while down"]
