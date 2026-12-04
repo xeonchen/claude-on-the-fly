@@ -95,12 +95,13 @@ CONTINUE_COMMAND = "$continue"
 # on arrival, and they walk away with no unread badge believing the message is
 # being worked on. Waiting until they have gone makes it an unread thread reply.
 DEFAULT_REPLY_LIMIT_NOTICE_SECONDS = 0.0
-# Ceiling on the gated-message backlog a thread keeps. The Continue button
-# replays that backlog in order, so the events have to be held somewhere, and
-# this bounds what one thread can pin on somebody who keeps typing past the gate.
-# Past the cap the oldest gated message is dropped and never runs. Not an
-# operator setting: a card that replays fifty turns is not a resume. The mention
-# notice's replay backlog uses the same cap, for the same reason.
+# Ceiling on the gated messages a thread keeps from ONE sender. The Continue
+# button replays that backlog in order, so the events have to be held somewhere,
+# and this bounds what one sender can pin on a thread by typing past the gate.
+# Past the cap that sender's own oldest gated message is dropped and never runs;
+# per sender, so a looping bot cannot push anyone else's out (ticket 1db4). Not
+# an operator setting: a card that replays fifty turns is not a resume. The
+# mention notice's replay backlog, already kept per person, uses the same cap.
 GATED_MSG_BACKLOG_MAX = 50
 # Ceiling on the debounce above, timed from the first gated message. Somebody
 # firing a message every three seconds would otherwise defer the notice for as
@@ -1155,13 +1156,41 @@ class _ConversationLookupError(Exception):
         self.error_class = error_class
 
 
-def _message_ref(channel: str, ts: str) -> str:
+_SILENCED_REF_SUFFIX = ":silenced"
+
+
+def _message_ref(channel: str, ts: str, *, silenced: bool = False) -> str:
     """The reference a turn carries for the message it answers.
 
     Opaque to the orchestrator, which only hands it back in `notify_start`.
     A channel id has no colon and a ts is digits and a dot, so the pair cannot
-    collide with another pair."""
-    return f"{channel}:{ts}"
+    collide with another pair.
+
+    A silenced sender's message carries the mark in the reference itself, so
+    the mark travels with the turn (`Turn.message`) rather than living only in
+    the pending queue: a thread evicted past the session cap loses its queue,
+    and its silenced turn was then answered when it started (ticket 1db4, a4e0
+    Critic r1 finding 6)."""
+    ref = f"{channel}:{ts}"
+    return ref + _SILENCED_REF_SUFFIX if silenced else ref
+
+
+def _ref_is_silenced(message: str | None) -> bool:
+    """Whether a reference from `_message_ref` carries the silenced mark."""
+    return bool(message) and message.endswith(_SILENCED_REF_SUFFIX)
+
+
+def _gated_sender(event: dict) -> str:
+    """Who sent a gated message, the way ingest names a sender: the user id,
+    else the bot id. The gated backlog's cap is counted per this value."""
+    return str(event.get("user") or event.get("bot_id") or "")
+
+
+def _ref_message(message: str) -> str:
+    """The (channel, ts) part of a reference, without its silenced mark."""
+    if message.endswith(_SILENCED_REF_SUFFIX):
+        return message[: -len(_SILENCED_REF_SUFFIX)]
+    return message
 
 
 def _log_catchup_failure(task: asyncio.Task) -> None:
@@ -2220,7 +2249,7 @@ class SlackFrontend(Frontend):
                         message,
                     )
                     route["reply_suppressed"] = True
-                elif suppressed[index]:
+                elif suppressed[index] or _ref_is_silenced(message):
                     route["reply_suppressed"] = True
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
@@ -2320,7 +2349,9 @@ class SlackFrontend(Frontend):
         )
         if route.get("via") == "button":
             self._tap_turns[(channel, message_ts)] += 1
-        return _message_ref(channel, message_ts)
+        return _message_ref(
+            channel, message_ts, silenced=route.get("reply_suppressed") is True
+        )
 
     def _forget_session(self, session_id: int) -> None:
         """Drop every per-session dict entry for one thread. All of this state
@@ -2346,7 +2377,11 @@ class SlackFrontend(Frontend):
         in_flight = self._in_flight.pop(session_id, None)
         if in_flight is not None:
             self._untap(in_flight)
-        self._in_flight_reply_suppressed.pop(session_id, None)
+        # `_in_flight_reply_suppressed` stays: the turn is still running, and
+        # if the thread comes back before it ends, its reply must still be
+        # withheld. `notify_complete` (every started turn reaches it) and the
+        # next `notify_start` are what clear it, so it holds at most one entry
+        # per running turn (ticket 1db4, a4e0 Critic r1 finding 6).
 
     # --- Lifecycle ---
 
@@ -2836,7 +2871,7 @@ class SlackFrontend(Frontend):
             chat_id,
             f"{sender_marker(sender_id, display)} {label}",
             source_event=source_event,
-            message=_message_ref(channel, ts),
+            message=_message_ref(channel, ts, silenced=silenced),
         )
         if not recorded and not silenced:
             await self._respond_ephemeral(
@@ -3926,6 +3961,15 @@ class SlackFrontend(Frontend):
             # compacts a second time.
             self._processed_ts.add(ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
+            # A silenced sender's `$compact` is refused, as its `$stop` and
+            # `$model` are. It used to compact, uncharged, so a looping silenced
+            # bot could run compactions without limit (ticket 1db4, a4e0
+            # Critic r2 L3).
+            if silenced:
+                self._ignore_silenced_command(
+                    channel, thread_ts, COMPACT_COMMAND, sender_id
+                )
+                return
             if self._orchestrator is None:
                 if not silenced:
                     await self._post_notice(
@@ -3946,8 +3990,6 @@ class SlackFrontend(Frontend):
                 bot_id,
                 is_trusted_bot,
             )
-            # A silenced sender's `$compact` still compacts, but its summary is a
-            # reply like any other and is withheld the same way.
             self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
             self._pending_reply_suppressed.setdefault(session_id, deque()).append(
                 silenced
@@ -4121,6 +4163,15 @@ class SlackFrontend(Frontend):
             self._ignore_silenced_command(
                 channel, thread_ts, CONTINUE_COMMAND, sender_id
             )
+            # The prefix is still a command word, not something the sender
+            # said: the agent gets the text after it. Every prefix, because the
+            # Continue button replays a gated `$continue <text>` with one more
+            # (ticket 1db4, a4e0 Critic r2 L1).
+            while stripped == CONTINUE_COMMAND or stripped.startswith(
+                CONTINUE_COMMAND + " "
+            ):
+                stripped = stripped[len(CONTINUE_COMMAND) :].strip()
+            text = stripped
         if is_continue and not silenced:
             self._reply_counts[session_id] = 0
             # A notice still waiting out its delay would land after the thread
@@ -4231,7 +4282,7 @@ class SlackFrontend(Frontend):
                 session_id,
                 final_text,
                 source_event=source_event,
-                message=_message_ref(channel, ts),
+                message=_message_ref(channel, ts, silenced=silenced),
             )
 
     async def _catchup(self, *, floor: str | None = None) -> None:
@@ -5132,14 +5183,22 @@ class SlackFrontend(Frontend):
             newest = backlog[-1]
             await self._unreact(newest["channel"], newest["ts"], GATED_EMOJI)
         backlog.append(event)
-        if len(backlog) > GATED_MSG_BACKLOG_MAX:
-            dropped = backlog.pop(0)
+        # The cap is per sender, and past it the sender's own oldest goes.
+        # A thread-wide cap dropped the thread's oldest, so a looping sender
+        # (a bot, silenced or not) pushed everyone else's gated messages out
+        # before anyone pressed Continue (ticket 1db4, a4e0 Critic r2 L4).
+        sender = _gated_sender(event)
+        own = [i for i, held in enumerate(backlog) if _gated_sender(held) == sender]
+        if len(own) > GATED_MSG_BACKLOG_MAX:
+            dropped = backlog.pop(own[0])
             logger.warning(
-                "slack %s/%s: gated backlog over %d, dropped the oldest (%s)",
+                "slack %s/%s: gated backlog over %d, dropped the oldest (%s) "
+                "from sender %s",
                 event["channel"],
                 event.get("thread_ts"),
                 GATED_MSG_BACKLOG_MAX,
                 dropped.get("ts"),
+                sender,
             )
         await self._react(event["channel"], event["ts"], GATED_EMOJI)
 
@@ -5700,6 +5759,10 @@ class SlackFrontend(Frontend):
         if message == "":
             logger.debug("notify_start: chat_id=%s turn answers no message", chat_id)
             return
+        # The reference carries the silenced mark (`_message_ref`), so it holds
+        # even when the pending entry is gone: a thread evicted past the
+        # session cap drops its queue, and the turn still starts (ticket 1db4).
+        ref_silenced = _ref_is_silenced(message)
         pending = self._pending_msg.get(chat_id)
         index = self._pending_index(pending, message)
         if pending is None or index is None:
@@ -5710,11 +5773,12 @@ class SlackFrontend(Frontend):
             logger.warning(
                 "notify_start: no pending reaction msg for chat_id=%s", chat_id
             )
+            self._in_flight_reply_suppressed[chat_id] = ref_silenced
             return
         channel, ts = pending[index]
         del pending[index]
         suppressed_queue = self._pending_reply_suppressed.get(chat_id)
-        suppress_reply = False
+        suppress_reply = ref_silenced
         if suppressed_queue is not None and index < len(suppressed_queue):
             suppress_reply = suppressed_queue[index]
             del suppressed_queue[index]
@@ -5741,8 +5805,9 @@ class SlackFrontend(Frontend):
             return None
         if message is None:
             return 0
+        target = _ref_message(message)
         for index, (channel, ts) in enumerate(pending):
-            if _message_ref(channel, ts) == message:
+            if _message_ref(channel, ts) == target:
                 return index
         return None
 

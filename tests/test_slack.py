@@ -5710,8 +5710,10 @@ class TestSuggestionActions:
 
         chat_id = frontend._session_id_for(self._tap())
         assert frontend._pending_reply_suppressed[chat_id] == deque([True])
+        # Since 1db4 the reference carries the mark too, so it survives the
+        # thread's eviction past the session cap.
         assert frontend._on_message.await_args.kwargs["message"] == _message_ref(
-            "C1", "99.1"
+            "C1", "99.1", silenced=True
         )
 
     async def test_spent_menus_cap_evicts_the_oldest(self, frontend):

@@ -292,7 +292,8 @@ async def test_a_silenced_compact_command_posts_nothing():
         await fe._ingest_event(_event(SILENT, "1790000000.000200", "$compact"))
         await _settle(orch)
 
-    compact.assert_awaited_once()
+    # Refused since 1db4 (a4e0 Critic r2 L3), as its other commands are.
+    compact.assert_not_awaited()
     assert _posts(fe) == []
 
 
@@ -899,3 +900,280 @@ async def test_a_picker_submit_from_a_silenced_sender_posts_and_runs_nothing(
         assert _posts(fe, ack=ack) == ["Running `/some-skill do it`…"]
         fe._on_message.assert_awaited_once()
         assert fe._on_message.await_args.args[1] == "/some-skill do it"
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, criterion 1 (a4e0 Critic r1 finding 6): the mark rides on the
+# message reference the turn carries, so a thread evicted past the session cap
+# (its pending queue dropped) and then re-hydrated still withholds the reply.
+# ---------------------------------------------------------------------------
+
+OTHER_ROOM = "D0OTHERROOM"
+
+
+async def test_a_queued_silenced_turn_keeps_its_mark_across_eviction():
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "fyi"))
+    message = fe._on_message.await_args.kwargs["message"]
+
+    fe._forget_session(SESSION)  # what `_evict_stale_sessions` does
+    fe._remember_session(SESSION, ROOM, THREAD)  # the thread comes back
+    await fe.notify_start(SESSION, message=message)
+    await fe.send(SESSION, Response(body="silenced answer"))
+
+    assert fe._in_flight_reply_suppressed.get(SESSION) is True
+    assert _posts(fe) == []
+
+
+async def test_a_running_silenced_turn_keeps_its_mark_across_eviction():
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "fyi"))
+    await fe.notify_start(SESSION, message=fe._on_message.await_args.kwargs["message"])
+
+    fe._forget_session(SESSION)
+    fe._remember_session(SESSION, ROOM, THREAD)
+    await fe.send(SESSION, Response(body="silenced answer"))
+
+    assert _posts(fe) == []
+
+
+async def test_a_queued_silenced_tap_keeps_its_mark_across_eviction():
+    """The tap path queues its turn the way a typed message does, so its
+    reference has to carry the mark too."""
+    fe, _ = _commanded(SILENT)
+    await fe._on_suggestion_action(_tap(SILENT))
+    message = fe._on_message.await_args.kwargs["message"]
+
+    fe._forget_session(SESSION)
+    fe._remember_session(SESSION, ROOM, THREAD)
+    await fe.notify_start(SESSION, message=message)
+    await fe.send(SESSION, Response(body="silenced answer"))
+
+    assert _posts(fe) == []
+
+
+async def test_an_ordinary_turn_still_answers_after_eviction():
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "question"))
+    message = fe._on_message.await_args.kwargs["message"]
+
+    fe._forget_session(SESSION)
+    fe._remember_session(SESSION, ROOM, THREAD)
+    await fe.notify_start(SESSION, message=message)
+    await fe.send(SESSION, Response(body="the answer"))
+
+    posts = _posts(fe)
+    assert len(posts) == 1 and "the answer" in posts[0]
+
+
+async def test_a_silenced_turn_evicted_by_the_session_cap_posts_nothing(monkeypatch):
+    """End to end: the owner's turn runs, the silenced message queues behind
+    it, a message in another thread evicts this one past the cap (cap 1 here,
+    1000 deployed), and the owner's next message brings it back. Before 1db4
+    the silenced turn found no pending entry at its start and was answered."""
+    from claude_on_the_fly import slack as slack_mod
+
+    monkeypatch.setattr(slack_mod, "session_cap", lambda: 1)
+    fe, orch = _wired()
+    gate = asyncio.Event()
+
+    async def run(workspace, session, prompt, *args, **kwargs):
+        if "zz-first" in prompt:
+            await gate.wait()
+            return Response(body="answer to first")
+        if "zz-silenced" in prompt:
+            return Response(body="silenced answer")
+        if "zz-again" in prompt:
+            return Response(body="answer to again")
+        return Response(body="answer elsewhere")
+
+    with patch.object(agent, "run", side_effect=run):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "zz-first"))
+        await fe._ingest_event(_event(SILENT, "1790000000.000300", "zz-silenced"))
+        other = dict(
+            _event(SPEAKER, "1790000000.000400", "zz-elsewhere"),
+            channel=OTHER_ROOM,
+            thread_ts="1790000000.000400",
+        )
+        await fe._ingest_event(other)
+        assert SESSION not in fe._sessions  # evicted
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000500", "zz-again"))
+        gate.set()
+        await _settle(orch)
+
+    posts = _posts(fe)
+    assert not any("silenced answer" in post for post in posts)
+    assert any("answer to first" in post for post in posts)
+    assert any("answer to again" in post for post in posts)
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, criterion 2 (a4e0 Critic r2 L1-L3).
+# ---------------------------------------------------------------------------
+
+
+def _continue_tap(user: str) -> dict:
+    return {
+        "user": {"id": user},
+        "actions": [{"value": f"{ROOM}|{THREAD}"}],
+        "response_url": "",
+    }
+
+
+def _dispatched(fe: SlackFrontend) -> list[str]:
+    return [call.args[1] for call in fe._on_message.await_args_list]
+
+
+async def test_a_silenced_continue_sends_no_prefix_to_the_agent():
+    fe, _ = _commanded(SILENT)
+
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "$continue hello"))
+
+    assert len(_dispatched(fe)) == 1
+    assert "hello" in _dispatched(fe)[0]
+    assert "$continue" not in _dispatched(fe)[0]
+
+
+async def test_a_silenced_message_replayed_by_continue_sends_no_prefix():
+    """The Continue button replays every gated event with a `$continue` prefix.
+    The owner's is stripped by the branch that resets the budget; a silenced
+    sender's went to the agent as typed, twice over for a typed `$continue`."""
+    from claude_on_the_fly.slack import reply_soft_limit
+
+    fe, _ = _commanded(SILENT)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = reply_soft_limit()
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "fyi one"))
+    await fe._ingest_event(_event(SILENT, "1790000000.000300", "$continue fyi two"))
+    fe._on_message.assert_not_awaited()
+
+    await fe._on_continue_action(_continue_tap(SPEAKER))
+
+    sent = _dispatched(fe)
+    assert len(sent) == 2
+    assert "fyi one" in sent[0] and "fyi two" in sent[1]
+    assert not any("$continue" in text for text in sent)
+
+
+async def test_a_silenced_compact_is_refused_and_compacts_nothing():
+    """L3: uncharged, a looping silenced bot could compact without limit. It is
+    refused like the silenced sender's other commands, and leaves no pending
+    entry behind."""
+    fe, orch = _commanded(SILENT)
+
+    await fe._ingest_event(_event(SILENT, "1790000000.000200", "$compact"))
+
+    orch.on_compact.assert_not_awaited()
+    assert not fe._pending_msg.get(SESSION)
+    assert _posts(fe) == []
+
+
+async def test_an_ordinary_compact_still_compacts():
+    fe, orch = _commanded(SPEAKER)
+
+    await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "$compact"))
+
+    orch.on_compact.assert_awaited_once()
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_compact_with_no_session_tells_only_an_unsilenced_sender(user):
+    fe = _frontend()
+    fe._on_message = AsyncMock()
+    assert fe._orchestrator is None
+
+    await fe._ingest_event(_event(user, "1790000000.000200", "$compact"))
+
+    if user == SILENT:
+        assert _posts(fe) == []
+    else:
+        assert _posts(fe) == ["Not connected to a session yet."]
+
+
+@pytest.mark.parametrize("user", [SILENT, SPEAKER])
+async def test_a_continue_click_from_a_silenced_sender_resumes_nothing(user):
+    from claude_on_the_fly.slack import reply_soft_limit
+
+    fe, _ = _commanded(user)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = reply_soft_limit()
+    with patch.object(fe, "_schedule_reply_limit_warning"):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "held"))
+    assert [e["ts"] for e in fe._gated_msgs[SESSION]] == ["1790000000.000200"]
+
+    await fe._on_continue_action(_continue_tap(user))
+
+    if user == SILENT:
+        assert fe._reply_counts[SESSION] == reply_soft_limit()
+        assert [e["ts"] for e in fe._gated_msgs[SESSION]] == ["1790000000.000200"]
+        fe._on_message.assert_not_awaited()
+        fe._delete_ephemeral.assert_not_awaited()
+    else:
+        assert SESSION not in fe._gated_msgs
+        assert "held" in _dispatched(fe)[0]
+
+
+# ---------------------------------------------------------------------------
+# Ticket 1db4, criterion 3 (a4e0 Critic r2 L4): a looping sender's gated
+# messages cannot push the owner's out of the thread's gated backlog.
+# ---------------------------------------------------------------------------
+
+LOOPER = "U0LOOPER"
+
+
+@pytest.mark.parametrize("looper", [LOOPER, SILENT])
+async def test_a_looping_sender_cannot_push_the_owners_gated_messages_out(looper):
+    """Sixty gated messages from a looping sender (silenced or not), with the
+    owner's gated messages before, inside and after the flood. The owner then
+    presses Continue, and every one of the owner's messages reaches the agent."""
+    from claude_on_the_fly.slack import GATED_MSG_BACKLOG_MAX, reply_soft_limit
+
+    fe, _ = _commanded(SPEAKER)
+    fe._delete_ephemeral = AsyncMock()  # type: ignore[method-assign]
+    fe._reply_counts[SESSION] = reply_soft_limit()
+    owner_texts = ["owner one", "owner two", "owner three", "owner four"]
+    flood = 60
+    assert flood > GATED_MSG_BACKLOG_MAX
+    serial = iter(range(200, 1000))
+
+    def ts() -> str:
+        return f"1790000000.{next(serial):06d}"
+
+    with patch.object(fe, "_schedule_reply_limit_warning"):
+        await fe._ingest_event(_event(SPEAKER, ts(), owner_texts[0]))
+        await fe._ingest_event(_event(SPEAKER, ts(), owner_texts[1]))
+        for n in range(flood):
+            if n == flood // 2:
+                await fe._ingest_event(_event(SPEAKER, ts(), owner_texts[2]))
+            await fe._ingest_event(_event(looper, ts(), f"loop {n}"))
+        await fe._ingest_event(_event(SPEAKER, ts(), owner_texts[3]))
+        fe._on_message.assert_not_awaited()
+
+        await fe._on_continue_action(_continue_tap(SPEAKER))
+
+    sent = _dispatched(fe)
+    for text in owner_texts:
+        assert sum(text in body for body in sent) == 1, text
+
+
+async def test_a_sender_past_the_cap_drops_only_its_own_oldest(caplog):
+    from claude_on_the_fly.slack import GATED_MSG_BACKLOG_MAX, reply_soft_limit
+
+    fe, _ = _commanded(SPEAKER)
+    fe._reply_counts[SESSION] = reply_soft_limit()
+    with (
+        patch.object(fe, "_schedule_reply_limit_warning"),
+        caplog.at_level("WARNING", logger="claude_on_the_fly.slack"),
+    ):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000100", "owner"))
+        for n in range(GATED_MSG_BACKLOG_MAX + 1):
+            await fe._ingest_event(_event(LOOPER, f"1790000000.{n + 200:06d}", "x"))
+
+    held = fe._gated_msgs[SESSION]
+    assert held[0]["ts"] == "1790000000.000100"
+    assert next(e["ts"] for e in held if e["user"] == LOOPER) == "1790000000.000201"
+    assert len([e for e in held if e["user"] == LOOPER]) == GATED_MSG_BACKLOG_MAX
+    assert "dropped the oldest (1790000000.000200)" in caplog.text
