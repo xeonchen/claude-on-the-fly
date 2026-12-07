@@ -3462,6 +3462,9 @@ class TestReplySoftLimit:
         frontend._app.client.reactions_remove.assert_not_awaited()
 
     async def test_forgetting_a_session_cancels_its_notice(self, frontend):
+        """For a sender who is not the owner. An owner's held messages and their
+        notice survive eviction (ticket bef4; tests/test_gated_loss.py)."""
+        frontend._pinned_owner_sender_ids = {"U_SOMEONE_ELSE"}
         session_id = _session_key("D1", "208.0")
         frontend._reply_counts[session_id] = DEFAULT_REPLY_SOFT_LIMIT
         frontend._app.client.reactions_add = AsyncMock()
