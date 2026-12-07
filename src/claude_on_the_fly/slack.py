@@ -1487,6 +1487,12 @@ def _ref_is_silenced(message: str | None) -> bool:
     return bool(message) and message.endswith(_SILENCED_REF_SUFFIX)
 
 
+# Set on the copy `_replay_gated` hands to `_ingest_event`. It travels with
+# that copy into the failed-event store, so a held message replayed from there
+# is still known to be one (ticket bef4).
+GATED_REPLAY_MARK = "_cotf_gated_replay"
+
+
 def _gated_sender(event: dict) -> str:
     """Who sent a gated message, the way ingest names a sender: the user id,
     else the bot id. The gated backlog's cap is counted per this value."""
@@ -2903,7 +2909,7 @@ class SlackFrontend(Frontend):
         self._shared_sessions.pop(session_id, None)
         self._session_sender_ids.pop(session_id, None)
         self._reply_counts.pop(session_id, None)
-        self._cancel_gate_notice(session_id)
+        self._forget_gated(session_id)
         self._cancel_thread_mention_notices(session_id)
         self._mention_taggers.pop(session_id, None)
         for key in [key for key in self._untagged_msgs if key[0] == session_id]:
@@ -2919,6 +2925,43 @@ class SlackFrontend(Frontend):
         # withheld. `notify_complete` (every started turn reaches it) and the
         # next `notify_start` are what clear it, so it holds at most one entry
         # per running turn (ticket 1db4, a4e0 Critic r1 finding 6).
+
+    def _forget_gated(self, session_id: int) -> None:
+        """The reply gate's part of forgetting a thread: keep the owner's held
+        messages, and drop the rest with a log line saying what went.
+
+        A thread is forgotten when another thread pushes it past the session
+        cap, which can happen while its owner has messages held behind the gate.
+        Dropping them took the messages and their card with them, and nobody was
+        told (ticket bef4, 1db4 Critic r3 LOW-3). The backlog is keyed by the
+        thread's hash, which is the same when the thread re-hydrates, and the
+        card's button routes by channel and thread, so keeping the entry is all
+        it takes for the next press to run them. The pending notice is kept with
+        them, since it is the owner's only way to learn the thread stopped; it
+        needs nothing that eviction clears.
+
+        Only the owner's are kept: the entry outlives the session cap, and it
+        stays bounded by the per-sender cap on each kept thread. Everyone
+        else's go as they did before, now logged.
+        """
+        held = self._gated_msgs.get(session_id) or []
+        kept = [event for event in held if self._is_owner(_gated_sender(event))]
+        dropped = [event for event in held if event not in kept]
+        if dropped:
+            logger.warning(
+                "slack: evicted thread dropped %d held message(s) from non-owners: %s",
+                len(dropped),
+                ", ".join(str(event.get("ts")) for event in dropped),
+            )
+        if not kept:
+            self._cancel_gate_notice(session_id)
+            return
+        self._gated_msgs[session_id] = kept
+        logger.info(
+            "slack: evicted thread keeps %d held owner message(s) for Continue: %s",
+            len(kept),
+            ", ".join(str(event.get("ts")) for event in kept),
+        )
 
     # --- Lifecycle ---
 
@@ -4737,7 +4780,10 @@ class SlackFrontend(Frontend):
         # it is stripped as a command word and never takes the branch that
         # resets the budget and empties `_gated_msgs` (ticket 1db4, Critic r2
         # LOW-B). `replayed` alone is not that signal: the mention card and the
-        # catch-up replay set it too, and their behaviour is unchanged.
+        # catch-up replay set it too, and their behaviour is unchanged. The
+        # mark covers the same copy when it comes back from the failed-event
+        # store, where it is replayed with `replayed` alone (ticket bef4).
+        continue_replay = continue_replay or bool(event.get(GATED_REPLAY_MARK))
         subtype = event.get("subtype")
         # Team binding first: an event from another workspace is not ours
         # to act on, whatever sender it names.
@@ -5234,6 +5280,12 @@ class SlackFrontend(Frontend):
         # authorized at the allow/block gate above; the resolved display `sender`
         # isn't assigned yet — and the notifier reads neither, so origin carries
         # sender_id.
+        #
+        # Never for a held message replayed by Continue (`continue_replay`). The
+        # trigger was off when it was typed, or this branch would have taken it
+        # before the gate, so it was sent as ordinary text and replays as such,
+        # even if a restart has since switched the trigger on (ticket bef4,
+        # 1db4 Critic r2 LOW-D).
         job_command = self._job_command
         if command == "job" and job_command and self._job_queue is not None:
             task = text.strip()[len(job_command) :].strip()
