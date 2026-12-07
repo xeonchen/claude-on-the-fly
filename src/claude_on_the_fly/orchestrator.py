@@ -1085,6 +1085,25 @@ class Orchestrator:
         self._journal.forget(running.get("journal_id", ""))
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        # A message that arrived while the drain was unwinding found the chat
+        # busy, so `_enqueue` queued it and started nothing, and the cancelled
+        # drain does not come back for it. Start one here, or it waits for the
+        # next message to this chat or a restart (ticket 738e). Only here, not in
+        # `_drain`'s own finally: shutdown cancels drains too, and must not start
+        # new turns on the way down. A stop that overlaps a shutdown can still
+        # start one here (shutdown listed its drains before this one existed);
+        # that turn is cancelled with the loop and offered back at the next
+        # start, never run twice. Turns queued before this stop were dropped
+        # above, so whatever is left came after it.
+        queue = self._queues.get(chat_id)
+        if queue is not None and not queue.empty() and not self.is_busy(chat_id):
+            logger.info(
+                "abort: chat_id=%s starting a drain for %s turn(s) queued during "
+                "the stop",
+                chat_id,
+                queue.qsize(),
+            )
+            self._running[chat_id] = asyncio.create_task(self._drain(chat_id))
         return True
 
     async def on_message(

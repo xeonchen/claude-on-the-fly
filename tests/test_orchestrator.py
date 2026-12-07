@@ -2066,6 +2066,136 @@ class TestAbort:
         assert not orch.is_busy(1)
 
 
+class _StopUnwindRace:
+    """Holds an aborted drain mid-unwind, so a message can land in that window.
+
+    The first turn hangs in `agent.run` until it is cancelled. Its unwind then
+    awaits `notify_complete`, the frontend round-trip the live bridge pays there,
+    and this holds that call until the test releases it. Events, not sleeps: the
+    window opens and closes exactly where the test says (ticket 738e).
+    """
+
+    def __init__(self, frontend: StubFrontend) -> None:
+        self.started = asyncio.Event()
+        self.unwinding = asyncio.Event()
+        self.release = asyncio.Event()
+        self.prompts: list[str] = []
+        self._held = False
+        original = frontend.notify_complete
+
+        async def held_notify_complete(chat_id: int) -> None:
+            await original(chat_id)
+            if not self._held:
+                self._held = True
+                self.unwinding.set()
+                await self.release.wait()
+
+        frontend.notify_complete = held_notify_complete  # type: ignore[method-assign]
+
+    async def run(self, _workspace, _session, prompt, *_a, **_kw) -> Response:
+        self.prompts.append(prompt)
+        if len(self.prompts) == 1:
+            self.started.set()
+            await asyncio.Event().wait()  # until the stop cancels it
+        return Response(body=f"answered {len(self.prompts)}")
+
+    def ran(self, word: str) -> int:
+        return sum(1 for prompt in self.prompts if word in prompt)
+
+
+class TestStopUnwindWindow:
+    """A message sent while a `$stop` unwinds its turn (abort called, drain not
+    yet finished) must still be answered, once, with no further message
+    (ticket 2026-12-01-738e)."""
+
+    async def _stop_with_a_message_in_the_window(
+        self, orch: Orchestrator, race: _StopUnwindRace, *, before: tuple[str, ...]
+    ) -> None:
+        await orch.on_message(1, "running-turn")
+        await asyncio.wait_for(race.started.wait(), timeout=2)
+        for text in before:
+            await orch.on_message(1, text)
+        stop = asyncio.create_task(orch.abort(1))
+        await asyncio.wait_for(race.unwinding.wait(), timeout=2)
+        # The window: abort has emptied the queue and cancelled the drain, and
+        # the drain is still unwinding, so the chat still reads as busy.
+        assert orch.is_busy(1)
+        await orch.on_message(1, "sent-in-window")
+        race.release.set()
+        assert await asyncio.wait_for(stop, timeout=2) is True
+        await _settle(orch)
+
+    async def test_a_message_in_the_window_runs_with_no_further_message(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        race = _StopUnwindRace(frontend)
+        with patch("claude_on_the_fly.orchestrator.agent") as mock_agent:
+            mock_agent.ATTACHMENT_PLATFORMS = ()
+            mock_agent.run = race.run
+            await self._stop_with_a_message_in_the_window(orch, race, before=())
+
+        # It was told "queued", so it is owed an answer without another message.
+        assert (1, 1) in frontend.queued_notifications
+        assert race.ran("sent-in-window") == 1
+        assert orch.queue_size(1) == 0
+        assert not orch.is_busy(1)
+
+    async def test_turns_queued_before_the_stop_are_still_dropped(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        race = _StopUnwindRace(frontend)
+        with patch("claude_on_the_fly.orchestrator.agent") as mock_agent:
+            mock_agent.ATTACHMENT_PLATFORMS = ()
+            mock_agent.run = race.run
+            await self._stop_with_a_message_in_the_window(
+                orch, race, before=("queued-before-1", "queued-before-2")
+            )
+
+        assert race.ran("queued-before") == 0
+        assert race.ran("sent-in-window") == 1
+        assert race.ran("running-turn") == 1
+
+    async def test_the_window_turn_runs_exactly_once(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        race = _StopUnwindRace(frontend)
+        with patch("claude_on_the_fly.orchestrator.agent") as mock_agent:
+            mock_agent.ATTACHMENT_PLATFORMS = ()
+            mock_agent.run = race.run
+            await self._stop_with_a_message_in_the_window(orch, race, before=())
+            # Ran on its own, before anything else arrived.
+            assert race.ran("sent-in-window") == 1
+            # A later message must not pick the window turn up a second time.
+            await orch.on_message(1, "a-later-message")
+            await _settle(orch)
+
+        assert race.ran("sent-in-window") == 1
+        assert race.ran("a-later-message") == 1
+        assert len(race.prompts) == 3
+
+    async def test_a_restart_replays_nothing_that_already_ran(
+        self, frontend: StubFrontend, event_log: EventLog
+    ) -> None:
+        orch = Orchestrator(frontend, "test", event_log=event_log)
+        race = _StopUnwindRace(frontend)
+        with patch("claude_on_the_fly.orchestrator.agent") as mock_agent:
+            mock_agent.ATTACHMENT_PLATFORMS = ()
+            mock_agent.run = race.run
+            await self._stop_with_a_message_in_the_window(
+                orch, race, before=("queued-before",)
+            )
+            assert race.ran("sent-in-window") == 1
+
+            # A fresh daemon over the same journal, as after a restart.
+            restarted = Orchestrator(frontend, "test", event_log=event_log)
+            assert await restarted.resume_pending() == (0, 0)
+            await _settle(restarted)
+
+        assert race.ran("sent-in-window") == 1
+        assert race.ran("queued-before") == 0
+        assert race.ran("running-turn") == 1
+
+
 # ---------------------------------------------------------------------------
 # Compaction
 # ---------------------------------------------------------------------------
