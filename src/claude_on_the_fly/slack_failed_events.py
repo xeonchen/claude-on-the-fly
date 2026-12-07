@@ -34,6 +34,13 @@ from claude_on_the_fly.slack_watermarks import DEFAULT_MAX_AGE_SECONDS, _event_t
 
 logger = logging.getLogger(__name__)
 
+# The key the Slack frontend sets on a held message replayed by Continue
+# (`slack.GATED_REPLAY_MARK`). Such an event is exempt from the age window in
+# `pending`: it was typed before the press, possibly days before, and the
+# window would otherwise drop it unrun at the next catch-up (ticket bef4,
+# Critic r1 LOW-2). The capacity cap still applies to it.
+GATED_REPLAY_MARK = "_cotf_gated_replay"
+
 # The 2026-10-27 outage left 52. Every stored event can also land in the
 # processed ledger when it replays, so this stays small next to that ledger.
 DEFAULT_CAPACITY = 100
@@ -130,10 +137,19 @@ class FailedSlackEvents:
         now: float | None = None,
         max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     ) -> list[dict]:
-        """Stored events oldest first, after dropping those past the window."""
+        """Stored events oldest first, after dropping those past the window.
+
+        A held message replayed by Continue (`GATED_REPLAY_MARK`) is never
+        dropped for its age; only `discard` or the capacity cap removes it.
+        """
         current = time.time() if now is None else now
         cutoff = current - max_age_seconds
-        stale = [key for key in self._entries if (_event_time(key[1]) or 0) < cutoff]
+        stale = [
+            key
+            for key, (event, _) in self._entries.items()
+            if (_event_time(key[1]) or 0) < cutoff
+            and not event.get(GATED_REPLAY_MARK)
+        ]
         for key in stale:
             del self._entries[key]
             logger.warning(

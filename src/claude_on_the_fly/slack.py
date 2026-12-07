@@ -60,6 +60,9 @@ from claude_on_the_fly.jobs.registry import make_queue
 from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
 from claude_on_the_fly.shared_room_slack import SlackRooms, hold_rules_from_settings
 from claude_on_the_fly.slack_failed_events import FailedSlackEvents
+from claude_on_the_fly.slack_failed_events import (
+    GATED_REPLAY_MARK as _FAILED_GATED_REPLAY_MARK,
+)
 from claude_on_the_fly.slack_mrkdwn import (
     SLACK_MESSAGE_CHAR_LIMIT,
     SLACK_TEXT_FIELD_BYTES,
@@ -1183,8 +1186,9 @@ def _ref_is_silenced(message: str | None) -> bool:
 
 # Set on the copy `_replay_gated` hands to `_ingest_event`. It travels with
 # that copy into the failed-event store, so a held message replayed from there
-# is still known to be one (ticket bef4).
-GATED_REPLAY_MARK = "_cotf_gated_replay"
+# is still known to be one, and is exempt from the store's age window (ticket
+# bef4). Defined in the store's module, which cannot import this one.
+GATED_REPLAY_MARK = _FAILED_GATED_REPLAY_MARK
 
 
 def _gated_sender(event: dict) -> str:
@@ -2372,8 +2376,15 @@ class SlackFrontend(Frontend):
         self._channel_names.pop(session_id, None)
         self._shared_sessions.pop(session_id, None)
         self._session_sender_ids.pop(session_id, None)
-        self._reply_counts.pop(session_id, None)
-        self._forget_gated(session_id)
+        if self._forget_gated(session_id):
+            # Held owner messages were kept, so the thread stays at the limit:
+            # a new owner message is held behind them, not run ahead of them,
+            # and Continue replays all of it in typed order (bef4 Critic r1 MED).
+            self._reply_counts[session_id] = max(
+                self._reply_counts.get(session_id, 0), reply_soft_limit()
+            )
+        else:
+            self._reply_counts.pop(session_id, None)
         self._cancel_thread_mention_notices(session_id)
         self._mention_taggers.pop(session_id, None)
         for key in [key for key in self._untagged_msgs if key[0] == session_id]:
@@ -2390,9 +2401,10 @@ class SlackFrontend(Frontend):
         # next `notify_start` are what clear it, so it holds at most one entry
         # per running turn (ticket 1db4, a4e0 Critic r1 finding 6).
 
-    def _forget_gated(self, session_id: int) -> None:
+    def _forget_gated(self, session_id: int) -> bool:
         """The reply gate's part of forgetting a thread: keep the owner's held
-        messages, and drop the rest with a log line saying what went.
+        messages, and drop the rest with a log line saying what went. Returns
+        whether anything was kept, so the caller keeps the thread at its limit.
 
         A thread is forgotten when another thread pushes it past the session
         cap, which can happen while its owner has messages held behind the gate.
@@ -2404,9 +2416,13 @@ class SlackFrontend(Frontend):
         them, since it is the owner's only way to learn the thread stopped; it
         needs nothing that eviction clears.
 
-        Only the owner's are kept: the entry outlives the session cap, and it
-        stays bounded by the per-sender cap on each kept thread. Everyone
-        else's go as they did before, now logged.
+        "Owner" is `_is_owner`. With `slack.owner_senders` set, that is the ids
+        on that list. With it absent, `_is_owner` is `_is_allowed`, so every
+        allowed person's held messages are kept, and only a trusted bot's (its
+        `B…` id is on a list of its own) are dropped. The entry outlives the
+        session cap and is bounded only by the per-sender cap on each kept
+        thread; it lives in memory, so a restart clears it. Everyone else's go
+        as they did before, now logged.
         """
         held = self._gated_msgs.get(session_id) or []
         kept = [event for event in held if self._is_owner(_gated_sender(event))]
@@ -2419,13 +2435,14 @@ class SlackFrontend(Frontend):
             )
         if not kept:
             self._cancel_gate_notice(session_id)
-            return
+            return False
         self._gated_msgs[session_id] = kept
         logger.info(
             "slack: evicted thread keeps %d held owner message(s) for Continue: %s",
             len(kept),
             ", ".join(str(event.get("ts")) for event in kept),
         )
+        return True
 
     # --- Lifecycle ---
 
@@ -3074,9 +3091,13 @@ class SlackFrontend(Frontend):
         One message that raises does not stop the rest. The caller popped the
         whole backlog, so an exception leaving this loop would lose every
         message after it: not sent, not held, not stored (ticket bef4, 1db4
-        Critic r3 LOW-4). `_ingest_event` has already put the one that raised
-        in the failed-event store, which the next catch-up replays, and
-        reported it to the orchestrator; here it is logged and the loop goes on.
+        Critic r3 LOW-4). `_ingest_event` has already reported the one that
+        raised to the orchestrator and, unless it raised after being marked
+        processed, put it in the failed-event store; here it is logged and the
+        loop goes on. The store replays it at every catch-up (each reconnect
+        and each start) until a replay goes through. The mark exempts it from
+        the store's 24-hour window, but not from its 100-event capacity, and an
+        event that does not serialize to JSON is not stored (both logged).
         """
         for event in events:
             ts = str(event.get("ts") or "")
@@ -3088,8 +3109,8 @@ class SlackFrontend(Frontend):
             except Exception as exc:
                 # Before `_ingest_event`, so nothing stored it yet.
                 logger.error(
-                    "continue: could not replay gated message %s from %s, kept "
-                    "for the next catch-up: %s",
+                    "continue: could not replay gated message %s from %s, "
+                    "stored for a catch-up replay: %s",
                     ts,
                     channel,
                     exc,
@@ -3103,8 +3124,8 @@ class SlackFrontend(Frontend):
                 )
             except Exception as exc:
                 logger.error(
-                    "continue: replay of gated message %s from %s raised, kept "
-                    "for the next catch-up: %s",
+                    "continue: replay of gated message %s from %s raised, "
+                    "stored for a catch-up replay unless already processed: %s",
                     ts,
                     channel,
                     exc,
