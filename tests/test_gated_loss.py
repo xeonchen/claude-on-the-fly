@@ -248,3 +248,56 @@ async def test_a_held_job_trigger_kept_after_a_failure_never_runs_as_a_job(
 
     queue.enqueue.assert_not_called()
     frontend._on_message.assert_awaited_once()
+
+
+# --- Critic r1 MED: after eviction, new owner messages queue behind the kept --
+
+
+async def test_after_eviction_a_new_owner_message_waits_behind_the_held_one(
+    frontend, monkeypatch
+):
+    """The owner's "deploy X" is held, the thread is evicted, and the owner
+    types again. The new message must not run ahead of the held one: it is
+    held too, and Continue replays both in the order they were typed."""
+    monkeypatch.setattr(slack_mod, "reply_limit_notice_seconds", lambda: 0)
+    session_id = _session_key("D1", ROOT)
+    frontend._reply_counts[session_id] = slack_mod.reply_soft_limit()
+
+    await frontend._ingest_event(_dm(_ts(1), "deploy X"))
+    assert [e["ts"] for e in frontend._gated_msgs[session_id]] == [_ts(1)]
+    _evict(frontend, session_id)
+
+    await frontend._ingest_event(_dm(_ts(2), "and then Y"))
+
+    frontend._on_message.assert_not_awaited()
+    assert [e["ts"] for e in frontend._gated_msgs[session_id]] == [_ts(1), _ts(2)]
+
+    await frontend._on_continue_action(_tap())
+
+    texts = [c.args[1] for c in frontend._on_message.await_args_list]
+    assert len(texts) == 2
+    assert "deploy X" in texts[0] and "and then Y" in texts[1]
+
+
+# --- Critic r1 LOW-2: a held message kept as failed is not aged out ---------
+
+
+def test_a_stored_held_message_outlives_the_age_window(tmp_path):
+    from claude_on_the_fly.slack_failed_events import FailedSlackEvents
+
+    store = FailedSlackEvents(tmp_path / "f.json")
+    held = {
+        "channel": "D1",
+        "ts": "1000.000100",
+        "text": "deploy X",
+        slack_mod.GATED_REPLAY_MARK: True,
+    }
+    plain = {"channel": "D1", "ts": "1000.000200", "text": "other"}
+    store.record_failure(held)
+    store.record_failure(plain)
+
+    two_days = 1000 + 2 * 24 * 3600
+    assert [e["ts"] for e in store.pending(now=two_days)] == ["1000.000100"]
+    # Still there after a restart reads the file back.
+    again = FailedSlackEvents(tmp_path / "f.json")
+    assert [e["ts"] for e in again.pending(now=two_days)] == ["1000.000100"]
