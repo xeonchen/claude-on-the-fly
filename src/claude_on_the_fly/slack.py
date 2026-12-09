@@ -4688,6 +4688,19 @@ class SlackFrontend(Frontend):
                 finish(channel, thread_ts, "", complete)
                 continue
             where = f"{channel}/{thread_ts}" if thread_ts else channel
+            if not await self._channel_type(channel):
+                # Read with no type, a DM message is not seen as one, so the
+                # direct forward never gets it, and the read still moved past
+                # it: a held DM thread after a restart whose positions were
+                # evicted and whose DM listing failed (ticket 5c26, LOW-2).
+                # Left unread, it keeps its position and read-through value,
+                # and the pass does not finish, so a later scan reads it.
+                logger.warning(
+                    "catch-up: cannot tell what kind of conversation %s is; "
+                    "left for the next scan",
+                    where,
+                )
+                continue
             not_scanned = len(targets) - index - 1 + still_queued
             logger.info("catch-up: %d new messages in %s", len(messages), where)
             in_dm = self._channel_types.get(channel, "") in direct_forward.DM_TYPES
