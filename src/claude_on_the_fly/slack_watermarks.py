@@ -246,12 +246,16 @@ class DmReadThrough:
     another DM's read stopped short (later than `through`), the oldest message
     a short read had read through, when `through` was first set, a DM
     position older than it (earlier than `through`), or, for a DM thread
-    whose read the scan cut short, where that read began (`hold`). A DM
-    thread with an own value is read by catch-up whether or not it still
-    holds a position (`threads`). A finished pass clears `dms`, so it holds
-    at most one entry per DM and DM thread the bot held a position for or is
-    in, and only between a pass that stopped short and the next one that
-    finishes.
+    whose read the scan cut short, where that read began (`hold`: a held
+    thread). A DM thread with an own value is read by catch-up whether or not
+    it still holds a position (`threads`), so a held thread does not age out
+    the way a position does. A finished pass clears `dms`, so it holds at
+    most one entry per DM and DM thread the bot held a position for or is in,
+    and only between a pass that stopped short and the next one that
+    finishes. A held thread whose read can never succeed would keep every pass
+    from finishing, and `dms` from ever clearing; so a DM or DM thread whose
+    read Slack answers as gone (thread or conversation not found, bot not in
+    it) counts as read whole and its own value goes (`forget`, ticket 5c26).
 
     The file name (`slack.unseen_dms.json`) is from when this held the floor
     for DMs with no position only; the keys `through` and `dms` are as then.

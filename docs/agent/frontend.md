@@ -146,7 +146,8 @@ producer: emit `Job`s and let the worker run them. Ask before making it a
 ## Slack catch-up
 
 `SlackFrontend._catchup` runs on every Socket Mode `hello`, the first one after a
-start included. It has five inputs:
+start included, and on a timed retry after a scan that left the DM pass unfinished
+(item 12). It has five inputs:
 
 | Input | Source | Read with |
 |---|---|---|
@@ -179,9 +180,21 @@ replay it.
 
 **One scan.**
 1. Catch-up builds its targets from positions inside the 24-hour restore window, and
-   drops older positions from memory, plus the bot's DMs that hold no channel
-   position, read first. Every target is snapshotted before the scan's first await,
-   and no read starts more than 24 hours back.
+   drops older positions from memory; plus the held DM threads, every DM thread with
+   its own read-through value whether or not it still holds a position (item 11);
+   plus the bot's DMs that hold no channel position, read first. Every target is
+   snapshotted before the scan's first await, and no read starts more than 24 hours
+   back. A held thread does not age out of the window the way a position does: it
+   leaves only when a pass finishes or Slack answers its read with
+   `thread_not_found`, `channel_not_found` or `not_in_channel`. Such a read counts as
+   read whole, and drops the DM or DM thread's position and own value
+   (`_CATCHUP_GONE_ERRORS`); before that, a thread whose replies read failed on every
+   scan kept every pass from finishing, so held values grew without bound and every
+   scan re-read them. Any other error is retried. A target whose conversation type is
+   not known (a held thread after a restart that evicted its positions and whose DM
+   listing failed) has its type looked up before its messages are ingested; when the
+   lookup fails too it is left unread, with its position and value unmoved, so the
+   pass does not finish and a later scan reads it.
 2. One scan ingests at most `slack_watermarks.MAX_CATCHUP_MESSAGES` (500), half the
    processed-event ledger's capacity. That bounds one scan, but no longer what dedupes
    a re-read: a DM is read again from its read-through (item 11), which can lie up to
@@ -206,8 +219,11 @@ replay it.
    where the DM is read from has its replies read too (`_ingest_dm`), inside the same
    budget, unless the scan reads that thread from its own position. History never
    returns replies. The thread gets a position at its root first, so a reply the cap
-   or a failure leaves is read next time. Known limit: a reply in a DM thread with no
-   thread position, under a root older than where the DM is read from, is not read.
+   or a failure leaves is read next time; if that position is evicted first, the
+   thread's held value (item 11) still names it. Known limit: a reply in a DM thread
+   with no thread position and no held value, under a root older than where the DM is
+   read from, is not read. A root whose replies read Slack answers as gone counts as
+   read whole (item 1).
 8. Every read stops at the moment the scan began (`scan_start`). A message sent after
    it arrives live; the bound is applied to what comes back, not sent as Slack's
    `latest`, whose page order was not checked.
@@ -230,17 +246,32 @@ replay it.
     whole, with no cap and no failure. Otherwise each one read whole moves its own
     value to `scan_start`, and each one cut short to the last message of the unbroken
     run it read (in a DM, the last top-level message whose replies were all read). A
-    DM thread the scan did not read whole also keeps where its read began, and every DM
-    thread holding its own value is a target whether or not it still holds a position:
-    the DM is read from past the thread's root, so once the thread's position is
-    evicted nothing else would read its replies. A read-through file that is there but
-    unreadable seeds `through` from the start of the 24-hour window, not the newest
-    position. The cost: every DM is re-read from there, live messages since included. What it reads
+    DM thread the scan did not read whole also keeps where its read began (a held
+    thread), and every DM thread holding its own value is a target whether or not it
+    still holds a position: the DM is read from past the thread's root, so once the
+    thread's position is evicted nothing else would read its replies. A held thread
+    whose read can never succeed would keep `through` from ever moving; a definitive
+    Slack answer drops it instead (item 1). A read-through file that is there but
+    unreadable (not JSON, not UTF-8, not an object, or with no usable `through`) seeds
+    `through` from the start of the 24-hour window, not the newest position. The cost:
+    every DM is re-read from there, live messages since included. What it reads
     twice is not acted on twice, within the processed-event ledger's 1,000 ids and the
     forwarded set's 1,000 (item 9). A message the reply limit gated is never marked
     processed, so it is recorded in `state/slack.gated.json` (the last 1,000) and
     catch-up leaves it to the Continue button: re-read, it was gated again with a
     second notice, or, after a restart reset the reply count, run without Continue.
+12. A scan that leaves the DM pass unfinished (a failed read, a failed DM listing, the
+    cap, a type it could not look up), or that raised, arms one timed retry
+    (`_after_catchup`): `CATCHUP_RETRY_FIRST_S` (60 s), doubling per unfinished scan
+    up to `CATCHUP_RETRY_MAX_S` (15 min), and back to 60 s once a pass finishes.
+    Without it a failed DM read was read again only at the next reconnect, and its
+    message was lost when none came within the 24-hour window. The retry is a task on
+    the bridge's event loop, not a thread; when it fires it starts a scan the way a
+    `hello` does (`_start_catchup`), or, while one runs, has that task scan once more.
+    A `hello` cancels a pending retry, since its own scan does the same work, and
+    `stop()` cancels it too. A retry scan replays the failed-event store like any
+    scan, and reads rooms from their positions with no floor. Only an unfinished DM
+    pass arms it: a failed room read still waits for the next `hello`.
 
 **The processed mark is the line between retry and no retry.** The message path marks
 `ts` processed just before `self._on_message`, after the turn text is built. The
