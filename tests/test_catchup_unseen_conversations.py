@@ -47,6 +47,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from slack_sdk.errors import SlackApiError
 
 from claude_on_the_fly import direct_forward
 from claude_on_the_fly import slack as slack_mod
@@ -893,13 +894,15 @@ class _SlackFake:
     `reply_count` and `latest_reply` as of now. Replies returns the root, then
     its replies after `oldest` (and before `latest`), oldest first. A key in
     `fail_once` raises on its first call only: a channel for history, a
-    (channel, root ts) pair for replies, "listing" for the DM listing.
+    (channel, root ts) pair for replies, "listing" for the DM listing. A key
+    in `fail_always` raises a `SlackApiError` with that code on every call.
     """
 
     def __init__(self) -> None:
         self.by_channel: dict[str, list[dict]] = {}
         self.dms: list[dict] = []
         self.fail_once: set = set()
+        self.fail_always: dict[object, str] = {}
         self._failed: set = set()
         self._last_now = 0.0
 
@@ -935,6 +938,9 @@ class _SlackFake:
         return msg
 
     def _maybe_fail(self, key: object) -> None:
+        if key in self.fail_always:
+            code = self.fail_always[key]
+            raise SlackApiError(code, {"ok": False, "error": code})
         if key in self.fail_once and key not in self._failed:
             self._failed.add(key)
             raise Exception("network")
@@ -1733,3 +1739,337 @@ class TestUnreadableReadThrough:
 
         assert any("read-through" in r.getMessage() for r in caplog.records)
         _assert_once_each(fe, forwarded, STRANGER, "sent while down", "sent live")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b'\xff\xfe{"through": "1.0"}',
+            b'{"dms": {}}',
+            b'{"through": null, "dms": {}}',
+            b'{"through": "garbage", "dms": {}}',
+        ],
+        ids=["non-utf8", "no-through", "null-through", "garbled-through"],
+    )
+    async def test_undecodable_or_through_less_file_seeds_from_the_window(
+        self, fe, forwarded, caplog, body
+    ):
+        """(ticket 5c26, LOW-3) Non-UTF-8 bytes raised out of the file's load
+        and stopped catch-up on every reconnect; a file with no usable
+        `through` was seeded again from the newest position. Both are now
+        unreadable, so `through` seeds from the 24 h window."""
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        await _hello(fe)
+
+        fake.post(KNOWN_DM, "sent while down", STRANGER)
+        fake.fail_once.add(KNOWN_DM)
+        await _hello(fe)
+        assert forwarded == []
+        await _live(fe, fake, KNOWN_DM, "sent live", STRANGER)
+
+        path = slack_mod.DATA_DIR / "state" / "slack.unseen_dms.json"
+        path.write_bytes(body)
+        with caplog.at_level(logging.WARNING):
+            await _hello(_restart(fake))
+
+        assert any("read-through" in r.getMessage() for r in caplog.records)
+        _assert_once_each(fe, forwarded, STRANGER, "sent while down", "sent live")
+
+
+# ---------------------------------------------------------------------------
+# A DM thread Slack says is gone (ticket 5c26, fix-check MED-1)
+# ---------------------------------------------------------------------------
+
+
+class TestGoneDmConversation:
+    """A DM thread whose replies read failed on every scan kept the pass from
+    ever finishing: it stayed a held target, `through` never moved, and every
+    reconnect read it again. A definitive Slack answer (the thread or the
+    conversation is gone, or the bot is not in it) now drops it from the
+    targets and from what the pass waits for. A transient failure does not."""
+
+    def _setup(self, fe: SlackFrontend) -> tuple[_SlackFake, str]:
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        root = fake.post(KNOWN_DM, "the root", STRANGER, ts=_ts(700))
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._record_watermark(KNOWN_DM, _ts(650), "im", thread_ts=root["ts"])
+        return fake, root["ts"]
+
+    @staticmethod
+    def _replies_reads(fe: SlackFrontend, root: str) -> int:
+        return sum(
+            1
+            for c in fe._app.client.conversations_replies.await_args_list
+            if c.kwargs.get("ts") == root
+        )
+
+    @pytest.mark.parametrize(
+        "code", ["thread_not_found", "channel_not_found", "not_in_channel"]
+    )
+    async def test_gone_thread_lets_the_pass_finish(self, fe, forwarded, code):
+        fake, root = self._setup(fe)
+        fake.fail_always[(KNOWN_DM, root)] = code
+        before = time.time()
+
+        await _hello(fe)
+
+        marker = fe._dm_read_through
+        assert marker.threads() == []
+        assert marker.through is not None and float(marker.through) >= before
+        assert (KNOWN_DM, root) not in fe._active_threads
+
+        reads = self._replies_reads(fe, root)
+        await _hello(fe)
+        assert self._replies_reads(fe, root) == reads
+        assert marker.threads() == []
+
+    async def test_gone_held_thread_after_a_restart_is_dropped(self, fe, forwarded):
+        """The unbounded case: a held value, no position left, every read
+        failing. One scan now drops it."""
+        fake, root = self._setup(fe)
+        await _hello(fe)  # a pass that reads everything
+        fake.post(KNOWN_DM, "reply", STRANGER, thread_ts=root, parent_user_id=STRANGER)
+        fake.fail_once.add((KNOWN_DM, root))
+        await _hello(fe)  # cut short: the thread is held
+        assert fe._dm_read_through.threads() != []
+
+        _evict_every_position()
+        fake.fail_always[(KNOWN_DM, root)] = "thread_not_found"
+        restarted = _restart(fake)
+        before = time.time()
+        await _hello(restarted)
+
+        marker = restarted._dm_read_through
+        assert marker.threads() == []
+        assert float(marker.through or 0) >= before
+
+    async def test_gone_dm_lets_the_pass_finish(self, fe, forwarded):
+        fake, _root = self._setup(fe)
+        fake.fail_always[KNOWN_DM] = "channel_not_found"
+        before = time.time()
+
+        await _hello(fe)
+
+        assert float(fe._dm_read_through.through or 0) >= before
+        assert KNOWN_DM not in fe._active_channels
+
+    @pytest.mark.parametrize("code", ["internal_error", "ratelimited", ""])
+    async def test_transient_failure_keeps_the_thread_held(self, fe, forwarded, code):
+        fake, root = self._setup(fe)
+        if code:
+            fake.fail_always[(KNOWN_DM, root)] = code
+        else:
+            fake.fail_once.add((KNOWN_DM, root))
+        before = time.time()
+
+        await _hello(fe)
+
+        marker = fe._dm_read_through
+        assert [t[:2] for t in marker.threads()] == [(KNOWN_DM, root)]
+        assert float(marker.through or 0) < before
+
+
+# ---------------------------------------------------------------------------
+# A held DM thread whose conversation type is unknown (ticket 5c26, LOW-2)
+# ---------------------------------------------------------------------------
+
+
+class TestHeldThreadOfUnknownType:
+    """After a restart whose positions were all evicted, and whose first DM
+    listing failed, a held DM thread's conversation type was unknown: its
+    reply was read with no type, so the direct forward never saw it as a DM,
+    and the read moved past it. The type is now looked up first; when that
+    fails too, the thread is not read and keeps its value."""
+
+    async def _held_after_restart(self, fe: SlackFrontend) -> tuple[_SlackFake, str]:
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        root = fake.post(KNOWN_DM, "the root", STRANGER, ts=_ts(700))
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._record_watermark(KNOWN_DM, _ts(650), "im", thread_ts=root["ts"])
+        await _hello(fe)
+        fake.post(
+            KNOWN_DM,
+            "reply while down",
+            STRANGER,
+            thread_ts=root["ts"],
+            parent_user_id=STRANGER,
+        )
+        fake.fail_once.add((KNOWN_DM, root["ts"]))
+        await _hello(fe)
+        _evict_every_position()
+        fake.fail_once.add("listing")
+        return fake, root["ts"]
+
+    async def test_reply_is_forwarded_once_its_type_is_looked_up(self, fe, forwarded):
+        fake, _root = await self._held_after_restart(fe)
+        assert forwarded == []
+
+        restarted = _restart(fake)
+        await _hello(restarted)
+
+        assert _texts(forwarded) == ["reply while down"]
+
+    async def test_unresolved_type_is_not_read_past(self, fe, forwarded):
+        fake, root = await self._held_after_restart(fe)
+        assert forwarded == []
+
+        restarted = _restart(fake)
+        restarted._app.client.conversations_info.side_effect = Exception("network")
+        await _hello(restarted)
+        assert forwarded == []
+        assert [t[:2] for t in restarted._dm_read_through.threads()] == [
+            (KNOWN_DM, root)
+        ]
+
+        restarted._app.client.conversations_info.side_effect = None
+        await _hello(restarted)
+        assert _texts(forwarded) == ["reply while down"]
+
+
+# ---------------------------------------------------------------------------
+# A failed DM read is retried without a reconnect (ticket 5c26, S1)
+# ---------------------------------------------------------------------------
+
+
+class TestRetryWithoutReconnect:
+    """Catch-up ran only on a `hello`, so a DM read that failed was retried
+    only at the next reconnect, and the message was lost when none came
+    within 24 h. A scan that leaves the DM pass unfinished now arms one
+    timed retry, backing off up to a ceiling, until a pass finishes."""
+
+    async def test_failed_dm_read_is_retried_and_delivered(
+        self, fe, forwarded, monkeypatch
+    ):
+        monkeypatch.setattr(slack_mod, "CATCHUP_RETRY_FIRST_S", 0.01, raising=False)
+        fake = _SlackFake()
+        fake.dms = [{"id": KNOWN_DM, "is_im": True}]
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        await _hello(fe)  # a pass that reads every DM whole
+
+        fake.post(KNOWN_DM, "missed while down", STRANGER)
+        fake.fail_once.add(KNOWN_DM)
+        await fe._on_socket_message(None, {"type": "hello"}, "")
+        await _await_hellos(fe)
+        assert forwarded == []
+
+        for _ in range(300):
+            if forwarded:
+                break
+            await asyncio.sleep(0.01)
+        await _await_hellos(fe)
+
+        assert _texts(forwarded) == ["missed while down"]
+        retry = getattr(fe, "_catchup_retry", None)
+        assert retry is None or retry.done()
+
+    async def test_backoff_doubles_to_a_ceiling_and_resets(self, fe, monkeypatch):
+        delays: list[float] = []
+        results = iter([False, False, False, False, False, False, True, False])
+
+        async def scan(**_kwargs) -> bool:
+            return next(results)
+
+        async def armed(delay: float) -> None:
+            delays.append(delay)
+
+        fe._connected_once = True
+        with (
+            patch.object(fe, "_catchup", scan),
+            patch.object(fe, "_catchup_retry_after", armed),
+        ):
+            for _ in range(8):
+                await fe._run_hello(None)
+                await asyncio.sleep(0)
+
+        first, ceiling = slack_mod.CATCHUP_RETRY_FIRST_S, slack_mod.CATCHUP_RETRY_MAX_S
+        assert first >= 30 and ceiling <= 3600
+        assert delays == [
+            first,
+            first * 2,
+            first * 4,
+            min(first * 8, ceiling),
+            min(first * 16, ceiling),
+            min(first * 32, ceiling),
+            first,
+        ]
+        assert max(delays) <= ceiling
+
+    async def test_a_raising_scan_arms_a_retry(self, fe, monkeypatch):
+        delays: list[float] = []
+
+        async def scan(**_kwargs) -> bool:
+            raise RuntimeError("boom")
+
+        async def armed(delay: float) -> None:
+            delays.append(delay)
+
+        fe._connected_once = True
+        with (
+            patch.object(fe, "_catchup", scan),
+            patch.object(fe, "_catchup_retry_after", armed),
+        ):
+            await fe._run_hello({"type": "hello"})
+            await asyncio.sleep(0)
+
+        assert delays == [slack_mod.CATCHUP_RETRY_FIRST_S]
+
+    async def test_a_hello_replaces_a_pending_retry(self, fe, monkeypatch):
+        fe._connected_once = True
+
+        async def unfinished(**_kwargs) -> bool:
+            return False
+
+        with patch.object(fe, "_catchup", unfinished):
+            await fe._run_hello(None)
+            pending = fe._catchup_retry
+            assert pending is not None and not pending.done()
+
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            await asyncio.sleep(0)
+            assert pending.cancelled()
+            await _await_hellos(fe)
+        await fe.stop()
+        assert fe._catchup_retry is None or fe._catchup_retry.done()
+
+    async def test_a_retry_during_a_running_scan_queues_one_more(self, fe):
+        fe._connected_once = True
+        release = asyncio.Event()
+        scans: list[str] = []
+
+        async def slow(**_kwargs) -> bool:
+            scans.append("scan")
+            if len(scans) == 1:
+                await release.wait()
+            return True
+
+        with patch.object(fe, "_catchup", slow):
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            await asyncio.sleep(0)
+            await fe._catchup_retry_after(0.0)
+            assert fe._catchup_again
+            release.set()
+            await _await_hellos(fe)
+
+        assert scans == ["scan", "scan"]
+
+    async def test_stop_cancels_a_pending_retry(self, fe):
+        fe._connected_once = True
+
+        async def unfinished(**_kwargs) -> bool:
+            return False
+
+        with patch.object(fe, "_catchup", unfinished):
+            await fe._run_hello(None)
+        pending = fe._catchup_retry
+        assert pending is not None and not pending.done()
+
+        await fe.stop()
+
+        assert pending.cancelled()
