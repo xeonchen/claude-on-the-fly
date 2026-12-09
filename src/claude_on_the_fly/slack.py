@@ -464,6 +464,15 @@ TIMEOUT_RETRIES = 2
 # Messages per history or replies page during catch-up. Slack recommends no
 # more than 200; the cursor fetches the rest.
 CATCHUP_PAGE_SIZE = 200
+# A catch-up that leaves the DM pass unfinished (a failed read, a failed DM
+# listing, the cap, or a scan that raised) arms one timed retry, so a missed DM
+# is not left until the next reconnect, which may not come within the 24 h
+# window (ticket 5c26). The wait doubles per unfinished scan, from a minute up
+# to fifteen, and goes back to a minute once a pass finishes: a Slack outage
+# costs a scan per quarter hour at most, and a missed message waits at most
+# that long past its cause. A `hello` replaces a pending retry.
+CATCHUP_RETRY_FIRST_S = 60.0
+CATCHUP_RETRY_MAX_S = 900.0
 # Seconds of elapsed time between spinner-verb changes. The order is shuffled
 # once per turn (at message-in); ticks just index into it by elapsed time.
 STATUS_VERB_ROTATE_SECS = 4
@@ -1566,6 +1575,10 @@ class SlackFrontend(Frontend):
         # The catch-up a Socket Mode `hello` starts. Held so it is not
         # collected mid-run, and so a test can await it.
         self._hello_task: asyncio.Task | None = None
+        # The timed retry an unfinished catch-up arms (`CATCHUP_RETRY_FIRST_S`),
+        # and the wait the next one will use; None is the first wait.
+        self._catchup_retry: asyncio.Task | None = None
+        self._catchup_retry_delay: float | None = None
         # In-flight `slack.direct_forward_command` runs, held so they are not
         # collected mid-run. Never awaited by the message path.
         self._forward_tasks: set[asyncio.Task] = set()
@@ -3731,6 +3744,14 @@ class SlackFrontend(Frontend):
         app_id = (message.get("connection_info") or {}).get("app_id")
         if isinstance(app_id, str) and app_id:
             self._app_id = app_id
+        # This hello's scan does what a pending retry would; if it too leaves
+        # the DM pass unfinished, it arms the next one.
+        self._cancel_catchup_retry()
+        self._start_catchup(message)
+
+    def _start_catchup(self, message: dict | None) -> None:
+        """Run `_run_hello` as `_hello_task`, or, while a scan runs, have that
+        task scan once more. `message` is the `hello`; None for a timed retry."""
         running = self._hello_task
         if running is not None and not running.done():
             # One scan at a time (290f r1). Two at once read the same
@@ -3743,14 +3764,15 @@ class SlackFrontend(Frontend):
             # position moved forwards that message again.
             self._catchup_again = True
             logger.info(
-                "Socket Mode: hello during a running catch-up; one more scan follows it"
+                "Socket Mode: %s during a running catch-up; one more scan follows it",
+                "hello" if message is not None else "retry",
             )
             return
         self._catchup_again = False
         self._hello_task = asyncio.create_task(self._run_hello(message))
         self._hello_task.add_done_callback(_log_catchup_failure)
 
-    async def _run_hello(self, message: dict) -> None:
+    async def _run_hello(self, message: dict | None) -> None:
         """`_on_hello`, then one more scan for each hello that came meanwhile.
 
         Each scan's failure is logged where it happens and does not stop the
@@ -3763,10 +3785,19 @@ class SlackFrontend(Frontend):
         moved a room's position past a message sent in the drop. After a scan
         that raised, the earlier floor stays. DMs do not use it: each is read
         from its read-through, which a live message never moves.
+
+        `message` None is a timed retry (`_catchup_retry_after`): its first
+        scan is a plain `_catchup`. When the last scan leaves the DM pass
+        unfinished, or raised, the next retry is armed (`_after_catchup`).
         """
         self._catchup_started = None
+        finished = False
         try:
-            await self._on_hello(message, None)
+            if message is None:
+                logger.info("catch-up: retrying an unfinished DM pass")
+                finished = await self._catchup()
+            else:
+                finished = await self._on_hello(message, None)
         except Exception as exc:
             logger.error("catch-up failed: %s", exc, exc_info=exc)
         floor = self._catchup_started
@@ -3776,13 +3807,44 @@ class SlackFrontend(Frontend):
                 "Socket Mode: reconnected during catch-up, running catch-up again"
             )
             try:
-                await self._catchup(floor=floor)
+                finished = await self._catchup(floor=floor)
             except Exception as exc:
                 logger.error("catch-up failed: %s", exc, exc_info=exc)
+                finished = False
                 continue
             floor = self._catchup_started
+        self._after_catchup(finished is True)
 
-    async def _on_hello(self, event, say):
+    def _after_catchup(self, finished: bool) -> None:
+        """Arm the next timed retry after a scan that left the DM pass
+        unfinished, doubling the wait up to `CATCHUP_RETRY_MAX_S`; after one
+        that finished, go back to the first wait.
+
+        Catch-up otherwise runs only on a `hello`, so a DM read that failed
+        was read again only at the next reconnect, and its message was lost
+        when none came within the 24 h window (ticket 5c26).
+        """
+        if finished:
+            self._catchup_retry_delay = None
+            return
+        delay = self._catchup_retry_delay or CATCHUP_RETRY_FIRST_S
+        self._catchup_retry_delay = min(delay * 2, CATCHUP_RETRY_MAX_S)
+        self._cancel_catchup_retry()
+        logger.info("catch-up: DM pass unfinished; retrying in %.0f s", delay)
+        self._catchup_retry = asyncio.create_task(self._catchup_retry_after(delay))
+        self._catchup_retry.add_done_callback(_log_catchup_failure)
+
+    async def _catchup_retry_after(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._start_catchup(None)
+
+    def _cancel_catchup_retry(self) -> None:
+        retry = self._catchup_retry
+        if retry is not None and not retry.done():
+            retry.cancel()
+        self._catchup_retry = None
+
+    async def _on_hello(self, event, say) -> bool:
         if not self._connected_once:
             self._connected_once = True
             restored = self._restore_watermarks()
@@ -3794,10 +3856,9 @@ class SlackFrontend(Frontend):
                 restored,
                 len(self._failed_events),
             )
-            await self._catchup()
-            return
+            return await self._catchup()
         logger.info("Socket Mode: reconnected, running catch-up")
-        await self._catchup()
+        return await self._catchup()
 
     async def _ingest_event(
         self,
@@ -4452,8 +4513,11 @@ class SlackFrontend(Frontend):
                 message=_message_ref(channel, ts, silenced=silenced),
             )
 
-    async def _catchup(self, *, floor: str | None = None) -> None:
+    async def _catchup(self, *, floor: str | None = None) -> bool:
         """Retry failed events, then fetch what active conversations missed.
+
+        Returns whether the DM pass finished (`DmReadThrough.complete`), or no
+        DM was due this scan; False arms a timed retry (`_after_catchup`).
 
         Channels are read with `conversations.history`, threads with
         `conversations.replies`, because history never returns thread replies.
@@ -4606,7 +4670,8 @@ class SlackFrontend(Frontend):
         marker.forget(sorted(gone))
         reads = [read for read in reads if (read[0], read[1]) not in gone]
         if not read_unseen:
-            return
+            # No DM is read this scan by design; a retry would read none either.
+            return True
         dm_targets = [
             (channel, thread_ts)
             for channel, thread_ts, _ in targets
@@ -4618,7 +4683,7 @@ class SlackFrontend(Frontend):
             and all(target in known_whole for target in dm_targets)
         ):
             marker.complete(scan_start)
-            return
+            return True
         # A DM thread this scan did not read whole keeps where its read began,
         # so it is read again from there even after its position is evicted.
         marker.hold(
@@ -4631,6 +4696,7 @@ class SlackFrontend(Frontend):
             ]
         )
         marker.mark([read for read in reads if self._may_be_dm(read[0])])
+        return False
 
     def _may_be_dm(self, channel: str) -> bool:
         """A DM or group DM, or a conversation whose type is not known."""
@@ -5087,6 +5153,11 @@ class SlackFrontend(Frontend):
             self._failed_events.discard(channel, ts)
 
     async def stop(self) -> None:
+        retry = self._catchup_retry
+        self._cancel_catchup_retry()
+        if retry is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await retry
         hello_task = self._hello_task
         if hello_task is not None and not hello_task.done():
             hello_task.cancel()
