@@ -190,7 +190,10 @@ replay it.
    read whole, and drops the DM or DM thread's position and own value
    (`_CATCHUP_GONE_ERRORS`); before that, a thread whose replies read failed on every
    scan kept every pass from finishing, so held values grew without bound and every
-   scan re-read them. Any other error is retried. A target whose conversation type is
+   scan re-read them. A conversation whose type is not cached counts as a possible
+   DM, so a room of unknown type that gets `channel_not_found` or `not_in_channel`
+   has its position dropped too; it gets a new one from its next live message. Any
+   other error is retried. A target whose conversation type is
    not known (a held thread after a restart that evicted its positions and whose DM
    listing failed) has its type looked up before its messages are ingested; when the
    lookup fails too it is left unread, with its position and value unmoved, so the
@@ -269,9 +272,19 @@ replay it.
     the bridge's event loop, not a thread; when it fires it starts a scan the way a
     `hello` does (`_start_catchup`), or, while one runs, has that task scan once more.
     A `hello` cancels a pending retry, since its own scan does the same work, and
-    `stop()` cancels it too. A retry scan replays the failed-event store like any
-    scan, and reads rooms from their positions with no floor. Only an unfinished DM
-    pass arms it: a failed room read still waits for the next `hello`.
+    `stop()` cancels it too; `stop()` sets a stopping flag before its first await, so
+    a scan or a retry that ends during stop arms and starts nothing. A retry scan
+    replays the failed-event store like any scan, and reads rooms from their positions
+    with no floor. Only an unfinished DM pass arms it: a failed room read still waits
+    for the next `hello`.
+    **The retry does not outlast the window.** No read starts more than 24 hours back
+    (item 1), so when a non-definitive failure keeps the DM pass unfinished for longer
+    than that, a message it held back and that is now older than the window is lost:
+    the next pass that succeeds reads only from the window's start. To give the
+    operator time to act, a DM pass that has stayed unfinished for
+    `CATCHUP_STALL_ALERT_S` (6 h) sends one alert (`Orchestrator.note_catchup_stalled`,
+    through the daemon's alert sink and its cooldown). It fires once per episode and
+    re-arms when a pass finishes. With no alert target configured it is only logged.
 
 **The processed mark is the line between retry and no retry.** The message path marks
 `ts` processed just before `self._on_message`, after the turn text is built. The
