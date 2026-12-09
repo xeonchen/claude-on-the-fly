@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from claude_on_the_fly.slack_watermarks import SlackWatermarks
+from claude_on_the_fly.slack_watermarks import DmReadThrough, SlackWatermarks
 
 
 class TestSlackWatermarks:
@@ -178,3 +178,74 @@ class TestThreadWatermarks:
         watermarks.record("C1", "100.0", thread_ts="bad")
 
         assert len(watermarks) == 0
+
+    def test_non_utf8_bytes_degrade_to_empty(self, tmp_path, caplog):
+        """(ticket 5c26) A decode error raised out of the constructor, and
+        catch-up builds this file before every scan."""
+        path = tmp_path / "w.json"
+        path.write_bytes(b'\xff\xfe{"channels": []}')
+        with caplog.at_level("WARNING"):
+            assert len(SlackWatermarks(path)) == 0
+        assert "ignoring" in caplog.text
+
+
+class TestDmReadThroughLoad:
+    """(ticket 5c26, LOW-3) What the read-through file's load counts as
+    unreadable: a `through` lost means the first value must come from the
+    24 h window, not the newest position."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b'\xff\xfe{"through": "100.0"}',
+            b"{not json",
+            b"[1, 2]",
+            b'{"dms": {}}',
+            b'{"through": null, "dms": {}}',
+            b'{"through": "garbage", "dms": {}}',
+            b'{"through": 100.0, "dms": {}}',
+        ],
+    )
+    def test_unusable_through_is_unreadable(self, tmp_path, caplog, body):
+        path = tmp_path / "r.json"
+        path.write_bytes(body)
+        with caplog.at_level("WARNING"):
+            marker = DmReadThrough(path)
+        assert marker.unreadable
+        assert marker.through is None
+        assert "read-through" in caplog.text
+
+    def test_a_good_file_is_readable(self, tmp_path):
+        path = tmp_path / "r.json"
+        path.write_text(json.dumps({"through": "100.0", "dms": {"D1": "90.0"}}))
+        marker = DmReadThrough(path)
+        assert not marker.unreadable
+        assert marker.through == "100.0"
+        assert marker.floor("D1") == "90.0"
+
+    def test_own_values_survive_a_lost_through(self, tmp_path):
+        """Each own value is still where that DM was read through."""
+        path = tmp_path / "r.json"
+        path.write_text(json.dumps({"dms": {"D1": "90.0", "D1/80.0": "85.0"}}))
+        marker = DmReadThrough(path)
+        assert marker.unreadable
+        assert marker.floor("D1") == "90.0"
+        assert marker.threads() == [("D1", "80.0", "85.0")]
+
+    def test_forget_drops_own_values(self, tmp_path):
+        """(ticket 5c26, MED-1) A conversation Slack says is gone keeps no
+        own value, so it is no longer a catch-up target."""
+        path = tmp_path / "r.json"
+        marker = DmReadThrough(path)
+        marker.seed("50.0", {})
+        marker.hold([("D1", "80.0", "85.0")])
+        marker.mark([("D2", "", "90.0")])
+
+        marker.forget([("D1", "80.0"), ("D2", ""), ("D3", "")])
+
+        assert marker.threads() == []
+        assert marker.floor("D2") == "50.0"
+        assert DmReadThrough(path).threads() == []
+        before = path.stat().st_mtime_ns
+        marker.forget([("D9", "")])
+        assert path.stat().st_mtime_ns == before
