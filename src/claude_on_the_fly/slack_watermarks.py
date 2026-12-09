@@ -77,7 +77,9 @@ class SlackWatermarks:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError covers both a JSON error and a UnicodeDecodeError: bytes
+            # that are not UTF-8 raised out of here and stopped every catch-up.
             logger.warning(
                 "slack watermarks: ignoring unreadable %s: %s", self._path, exc
             )
@@ -269,7 +271,10 @@ class DmReadThrough:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError covers both a JSON error and a UnicodeDecodeError:
+            # bytes that are not UTF-8 raised out of here and stopped every
+            # catch-up until the file was fixed (ticket 5c26).
             logger.warning(
                 "slack DM read-through: ignoring unreadable %s: %s", self._path, exc
             )
@@ -282,6 +287,16 @@ class DmReadThrough:
         through = raw.get("through")
         if isinstance(through, str) and _event_time(through) is not None:
             self._through = through
+        else:
+            # Every write carries `through` once catch-up has set it, so a file
+            # without a usable one lost it. Seeding from the newest position
+            # could then pass a span no pass read (ticket 5c26).
+            logger.warning(
+                "slack DM read-through: no usable `through` in %s: %r",
+                self._path,
+                through,
+            )
+            self._unreadable = True
         dms = raw.get("dms")
         if isinstance(dms, dict):
             for key, ts in dms.items():
@@ -300,7 +315,8 @@ class DmReadThrough:
 
     @property
     def unreadable(self) -> bool:
-        """The file was there but could not be read. Its `through` is lost, so
+        """The file was there but could not be read (not JSON, not UTF-8, not
+        an object), or held no usable `through`. Its `through` is lost, so
         the first value must not come from the newest position, which a live
         message may have moved past a span no pass read."""
         return self._unreadable
