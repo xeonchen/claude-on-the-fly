@@ -5846,6 +5846,21 @@ class TestHandlerHealth:
         assert orch.heartbeat_extra()["handler"]["failures"] == 1
         assert "could not deliver the message handler alert" in caplog.text
 
+    async def test_a_stalled_catchup_goes_to_the_alert_target(
+        self, frontend: StubFrontend
+    ) -> None:
+        """(ticket 5c26, LOW-C) The frontend reports a DM catch-up pass that
+        has stayed unfinished; it reaches the same sink, cooldown included."""
+        sink = _alert_sink()
+        orch = Orchestrator(frontend, "slack", alert_sink=sink)
+
+        await orch.note_catchup_stalled("unfinished for 6 h")
+
+        origin, result = sink.alert.await_args.args
+        assert origin == {"kind": "daemon", "entry": "slack DM catch-up"}
+        assert result.ok is False
+        assert result.text == "unfinished for 6 h"
+
 
 class TestStartupCanary:
     @pytest.fixture
