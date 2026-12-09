@@ -2139,6 +2139,18 @@ class TestStalledCatchupAlert:
             assert len(alerts) == 2
         await fe.stop()
 
+    async def test_a_stop_during_the_alert_arms_no_retry(self, fe):
+        async def note(_detail: str) -> None:
+            fe._stopping = True  # stop() began while the alert was sent
+
+        fe._orchestrator = MagicMock()
+        fe._orchestrator.note_catchup_stalled = note
+        fe._catchup_unfinished_since = time.time() - 7 * 3600
+
+        await fe._after_catchup(False)
+
+        assert fe._catchup_retry is None
+
     async def test_no_orchestrator_no_alert(self, fe):
         async def armed(_delay: float) -> None:
             return None

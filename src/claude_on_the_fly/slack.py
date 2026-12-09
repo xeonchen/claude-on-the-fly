@@ -473,6 +473,10 @@ CATCHUP_PAGE_SIZE = 200
 # that long past its cause. A `hello` replaces a pending retry.
 CATCHUP_RETRY_FIRST_S = 60.0
 CATCHUP_RETRY_MAX_S = 900.0
+# A DM pass unfinished this long alerts the operator, once per episode. Past
+# the 24 h read window the messages it held back are lost without a sound
+# (ticket 5c26, LOW-C); six hours leaves most of that window to act in.
+CATCHUP_STALL_ALERT_S = 6 * 3600.0
 # Seconds of elapsed time between spinner-verb changes. The order is shuffled
 # once per turn (at message-in); ticks just index into it by elapsed time.
 STATUS_VERB_ROTATE_SECS = 4
@@ -1579,6 +1583,12 @@ class SlackFrontend(Frontend):
         # and the wait the next one will use; None is the first wait.
         self._catchup_retry: asyncio.Task | None = None
         self._catchup_retry_delay: float | None = None
+        # When the DM pass first stayed unfinished in this episode (wall
+        # clock), and whether the operator was told (`CATCHUP_STALL_ALERT_S`).
+        self._catchup_unfinished_since: float | None = None
+        self._catchup_stall_alerted = False
+        # Set by stop(): a scan that ends after it arms no retry.
+        self._stopping = False
         # In-flight `slack.direct_forward_command` runs, held so they are not
         # collected mid-run. Never awaited by the message path.
         self._forward_tasks: set[asyncio.Task] = set()
@@ -3813,9 +3823,9 @@ class SlackFrontend(Frontend):
                 finished = False
                 continue
             floor = self._catchup_started
-        self._after_catchup(finished is True)
+        await self._after_catchup(finished is True)
 
-    def _after_catchup(self, finished: bool) -> None:
+    async def _after_catchup(self, finished: bool) -> None:
         """Arm the next timed retry after a scan that left the DM pass
         unfinished, doubling the wait up to `CATCHUP_RETRY_MAX_S`; after one
         that finished, go back to the first wait.
@@ -3823,10 +3833,39 @@ class SlackFrontend(Frontend):
         Catch-up otherwise runs only on a `hello`, so a DM read that failed
         was read again only at the next reconnect, and its message was lost
         when none came within the 24 h window (ticket 5c26).
+
+        A pass unfinished for `CATCHUP_STALL_ALERT_S` alerts the operator,
+        once until a pass finishes: a failure that outlasts the 24 h window
+        loses what it held back, and the clamp gives no other sign. After
+        stop() nothing is armed: a scan ending during stop's own awaits
+        would otherwise leave a retry running past it.
         """
         if finished:
             self._catchup_retry_delay = None
+            self._catchup_unfinished_since = None
+            self._catchup_stall_alerted = False
             return
+        if self._stopping:
+            return
+        now = time.time()
+        if self._catchup_unfinished_since is None:
+            self._catchup_unfinished_since = now
+        stalled = now - self._catchup_unfinished_since
+        if not self._catchup_stall_alerted and stalled >= CATCHUP_STALL_ALERT_S:
+            self._catchup_stall_alerted = True
+            logger.error(
+                "catch-up: DM pass unfinished for %.1f h; alerting", stalled / 3600
+            )
+            if self._orchestrator is not None:
+                await self._orchestrator.note_catchup_stalled(
+                    f"Slack DM catch-up has not finished a pass for "
+                    f"{stalled / 3600:.1f} h (retrying every "
+                    f"{CATCHUP_RETRY_MAX_S / 60:.0f} min at most). A DM message "
+                    "it has not read is lost once the failure outlasts the "
+                    "24 h read window. See the bridge log for the failing read."
+                )
+            if self._stopping:
+                return
         delay = self._catchup_retry_delay or CATCHUP_RETRY_FIRST_S
         self._catchup_retry_delay = min(delay * 2, CATCHUP_RETRY_MAX_S)
         self._cancel_catchup_retry()
@@ -3836,7 +3875,8 @@ class SlackFrontend(Frontend):
 
     async def _catchup_retry_after(self, delay: float) -> None:
         await asyncio.sleep(delay)
-        self._start_catchup(None)
+        if not self._stopping:
+            self._start_catchup(None)
 
     def _cancel_catchup_retry(self) -> None:
         retry = self._catchup_retry
@@ -5153,6 +5193,8 @@ class SlackFrontend(Frontend):
             self._failed_events.discard(channel, ts)
 
     async def stop(self) -> None:
+        # First, before any await: a scan that ends during one arms no retry.
+        self._stopping = True
         retry = self._catchup_retry
         self._cancel_catchup_retry()
         if retry is not None:

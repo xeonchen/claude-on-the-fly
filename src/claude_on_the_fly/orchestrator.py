@@ -2077,6 +2077,15 @@ class Orchestrator:
             f"{detail}\n{self._handler_failures} failure(s) since start.",
         )
 
+    async def note_catchup_stalled(self, detail: str) -> None:
+        """The frontend's catch-up has left its DM pass unfinished for hours.
+
+        Past the 24 h read window, what it held back is lost without a sound,
+        so the operator hears of it first (ticket 5c26). The frontend sends one
+        per episode; the sink's own cooldown still applies.
+        """
+        await self._alert_operator("DM catch-up", detail)
+
     async def run_canary(self) -> None:
         """One real agent turn at startup, so a broken agent fails loudly now.
 
