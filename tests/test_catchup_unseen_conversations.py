@@ -2073,3 +2073,102 @@ class TestRetryWithoutReconnect:
         await fe.stop()
 
         assert pending.cancelled()
+
+    async def test_a_scan_ending_during_stop_arms_no_retry(self, fe):
+        """(ticket 5c26, LOW-A) stop() awaited the retry's cancellation before
+        cancelling the hello task; a scan that ended in that await armed a new
+        retry after stop."""
+        fe._connected_once = True
+        release = asyncio.Event()
+
+        async def unfinished(**_kwargs) -> bool:
+            await release.wait()
+            return False
+
+        with patch.object(fe, "_catchup", unfinished):
+            await fe._on_socket_message(None, {"type": "hello"}, "")
+            await asyncio.sleep(0)
+            fe._catchup_retry = asyncio.create_task(asyncio.sleep(100))
+            release.set()
+            await fe.stop()
+            await asyncio.sleep(0)
+
+        assert fe._catchup_retry is None or fe._catchup_retry.done()
+
+
+# ---------------------------------------------------------------------------
+# A DM pass unfinished for hours alerts the operator (ticket 5c26, LOW-C)
+# ---------------------------------------------------------------------------
+
+
+class TestStalledCatchupAlert:
+    """A non-definitive failure that lasts past the 24 h window loses the
+    messages it held back, silently: the clamp moves past them. A DM pass that
+    has stayed unfinished for `CATCHUP_STALL_ALERT_S` alerts once per episode,
+    and a finished pass re-arms it."""
+
+    async def test_alerts_once_per_episode(self, fe, monkeypatch):
+        alerts: list[str] = []
+
+        async def note(detail: str) -> None:
+            alerts.append(detail)
+
+        fe._orchestrator = MagicMock()
+        fe._orchestrator.note_catchup_stalled = note
+
+        async def armed(_delay: float) -> None:
+            return None
+
+        threshold = getattr(slack_mod, "CATCHUP_STALL_ALERT_S", 6 * 3600.0)
+        assert threshold <= 6 * 3600.0
+        with patch.object(fe, "_catchup_retry_after", armed):
+            await fe._after_catchup(False)
+            assert alerts == []
+            fe._catchup_unfinished_since = time.time() - threshold - 1
+            await fe._after_catchup(False)
+            assert len(alerts) == 1
+            assert "24 h" in alerts[0]
+            await fe._after_catchup(False)
+            assert len(alerts) == 1  # once per episode
+
+            await fe._after_catchup(True)  # a pass finished: re-armed
+            await fe._after_catchup(False)
+            assert len(alerts) == 1
+            fe._catchup_unfinished_since = time.time() - threshold - 1
+            await fe._after_catchup(False)
+            assert len(alerts) == 2
+        await fe.stop()
+
+    async def test_no_orchestrator_no_alert(self, fe):
+        async def armed(_delay: float) -> None:
+            return None
+
+        fe._orchestrator = None
+        with patch.object(fe, "_catchup_retry_after", armed):
+            await fe._after_catchup(False)
+            fe._catchup_unfinished_since = time.time() - 7 * 3600
+            await fe._after_catchup(False)
+        await fe.stop()
+
+
+# ---------------------------------------------------------------------------
+# A room of unknown type that Slack calls gone (ticket 5c26, LOW-B)
+# ---------------------------------------------------------------------------
+
+
+class TestUntypedRoomGone:
+    """A conversation whose type is not cached may be a DM, so a gone answer
+    for it drops its position, even when it is in fact a room."""
+
+    @pytest.mark.parametrize("code", ["channel_not_found", "not_in_channel"])
+    async def test_untyped_room_position_is_dropped(self, fe, forwarded, code):
+        fake = _SlackFake()
+        _wire(fe, fake)
+        fe._record_watermark(KNOWN_DM, _ts(600), "im")
+        fe._record_watermark(ROOM, _ts(500))
+        fe._channel_types.pop(ROOM, None)
+        fake.fail_always[ROOM] = code
+
+        await _hello(fe)
+
+        assert ROOM not in fe._active_channels
