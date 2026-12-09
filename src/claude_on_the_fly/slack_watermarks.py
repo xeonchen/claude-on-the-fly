@@ -392,6 +392,17 @@ class DmReadThrough:
         if changed:
             self._save()
 
+    def forget(self, gone: list[tuple[str, str]]) -> None:
+        """DMs (or DM threads), as (channel, thread_ts), that Slack said are
+        gone or closed to the bot. Their own values go, so they stop being
+        catch-up targets (`threads`) and stop holding a pass open."""
+        changed = False
+        for channel, thread_ts in gone:
+            if self._dms.pop(_dm_key(channel, thread_ts), None) is not None:
+                changed = True
+        if changed:
+            self._save()
+
     def complete(self, ts: str) -> None:
         """A pass read every DM whole through `ts`: `through` moves up to it,
         and every DM's own value at or before it is dropped."""

@@ -494,6 +494,17 @@ _DOWNLOAD_CHUNK = 64 * 1024
 # as the plain reply it is: same sender gates, same @mention gate, same thread.
 _ALLOWED_SUBTYPES = {"file_share", "thread_broadcast"}
 _FALLBACK_ERRORS = frozenset({"not_in_channel", "is_archived", "channel_not_found"})
+# Slack's answers to a catch-up read that no retry will change: the thread or
+# the conversation is gone, or the bot is not in it. A read failing with one of
+# these counts as read whole, with nothing in it, and a DM or DM thread that
+# gets one is dropped from the targets (ticket 5c26, MED-1). Anything else
+# (rate limits, server errors, a dropped connection, a missing scope an
+# operator can grant) is a failure the next scan tries again. The two
+# conversation codes are the ones `_bot_conversation` already treats as
+# definitive.
+_CATCHUP_GONE_ERRORS = frozenset(
+    {"thread_not_found", "channel_not_found", "not_in_channel"}
+)
 
 
 # Trusted bots normally bypass the channel @mention gate. A per-bot policy can
@@ -1584,6 +1595,9 @@ class SlackFrontend(Frontend):
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
         self._channel_types: dict[str, str] = {}  # channel_id -> channel_type
+        # Conversations, as (channel, thread_ts), that the running catch-up
+        # read got a `_CATCHUP_GONE_ERRORS` answer for. Reset by each scan.
+        self._catchup_gone: set[tuple[str, str]] = set()
         self._own_dm: dict[str, tuple[bool, float]] = {}
         # Membership is authorization state, not immutable channel metadata.
         # Cache definitive answers briefly, and never cache an answer produced by
@@ -4493,6 +4507,7 @@ class SlackFrontend(Frontend):
         # newest position, past a message the outage missed.
         scan_start = f"{time.time():.6f}"
         self._catchup_started = scan_start
+        self._catchup_gone = set()
         cutoff = float(scan_start) - DEFAULT_MAX_AGE_SECONDS
 
         def clamp(ts: str) -> str:
@@ -4578,6 +4593,18 @@ class SlackFrontend(Frontend):
                 targets, left, until=scan_start, held_threads=held_threads
             )
             reads.extend(known_reads)
+        # A DM or DM thread Slack said is gone was read whole, with nothing in
+        # it, so it holds no pass open. It also stops being a target: its
+        # position and its own read-through value go, or a held value that no
+        # read can clear would be read on every scan for good (ticket 5c26).
+        gone = {key for key in self._catchup_gone if self._may_be_dm(key[0])}
+        for channel, thread_ts in gone:
+            if thread_ts:
+                self._active_threads.pop((channel, thread_ts), None)
+            else:
+                self._active_channels.pop(channel, None)
+        marker.forget(sorted(gone))
+        reads = [read for read in reads if (read[0], read[1]) not in gone]
         if not read_unseen:
             return
         dm_targets = [
@@ -4946,7 +4973,17 @@ class SlackFrontend(Frontend):
                     f"{channel}/{thread_ts}" if thread_ts else channel,
                     exc,
                 )
-                complete = False
+                code = (
+                    exc.response.get("error")
+                    if isinstance(exc, SlackApiError)
+                    else None
+                )
+                if code in _CATCHUP_GONE_ERRORS:
+                    # Nothing left to read, and no retry will change that:
+                    # read whole, so it holds no pass open (ticket 5c26).
+                    self._catchup_gone.add((channel, thread_ts))
+                else:
+                    complete = False
                 break
             past_until = False
             for msg in resp.get("messages", []):
