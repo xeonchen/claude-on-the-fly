@@ -233,6 +233,8 @@ FIELDS: dict[str, Field] = {
     "slack.direct_forward_skip_senders": Field(
         "SLACK_DIRECT_FORWARD_SKIP_SENDER_IDS", sep=","
     ),
+    "slack.thread_delivery_command": Field("SLACK_THREAD_DELIVERY_COMMAND"),
+    "slack.thread_delivery_claims": Field("SLACK_THREAD_DELIVERY_CLAIMS"),
     "slack.shared_room_hold_names": Field("SLACK_SHARED_ROOM_HOLD_NAMES", sep=","),
     # Newline-joined: a regex can hold a comma (`{4}`) and a space.
     "slack.shared_room_hold_patterns": Field(

@@ -39,6 +39,7 @@ from claude_on_the_fly import (
     settings,
     shared_room,
     suggestion_deny,
+    thread_delivery,
 )
 from claude_on_the_fly.agent import (
     DATA_DIR,
@@ -1925,6 +1926,10 @@ class SlackFrontend(Frontend):
         # In-flight `slack.direct_forward_command` runs, held so they are not
         # collected mid-run. Never awaited by the message path.
         self._forward_tasks: set[asyncio.Task] = set()
+        # In-flight `slack.thread_delivery_command` runs, by (channel, ts). The
+        # message is not marked processed until one ends, so a copy that arrives
+        # meanwhile is dropped here and one after a restart runs again.
+        self._deliveries: dict[tuple[str, str], asyncio.Task] = {}
         # From the Socket Mode `hello` frame. Catch-up skips this app's posts.
         self._app_id = ""
         self._sessions: OrderedDict[int, tuple[str, str | None]] = OrderedDict()
@@ -4662,6 +4667,82 @@ class SlackFrontend(Frontend):
         )
         await direct_forward.run(command, payload)
 
+    def _start_thread_delivery(
+        self, event: dict, source: SourceEvent, *, channel_type: str
+    ) -> bool:
+        """Hand an owner's reply in a held DM thread to the delivery command.
+
+        True when a run for it is in flight and the caller must stop. Nothing
+        waits for the command: the next message is handled while it runs. Only
+        a message a person typed counts, from an id on `owner_senders`; with no
+        such list nobody is the owner here.
+        """
+        if thread_delivery.DONE_MARK in event:
+            return False
+        key = (source.channel_id, source.ts)
+        if key in self._deliveries:
+            self._skip(True, "delivery in flight for %s/%s", *key)
+            return True
+        if (
+            channel_type != "im"
+            or source.thread_ts == source.ts
+            or source.bot_id
+            or source.app_id
+        ):
+            return False
+        command = thread_delivery.command_for(source.thread_ts)
+        if (
+            command is None
+            or not self._owner_list_in_force
+            or not self._is_owner(source.user)
+        ):
+            return False
+        # Recorded before the run, not after: if the process stops during it, this
+        # makes the thread one the next catch-up reads, from its last whole read.
+        # Known limit: a scan that finished during the run has read past it.
+        self._record_watermark(
+            source.channel_id, source.ts, channel_type, source.thread_ts
+        )
+        task = asyncio.create_task(
+            self._deliver_to_thread_holder(command, event, source)
+        )
+        self._deliveries[key] = task
+        task.add_done_callback(lambda _: self._deliveries.pop(key, None))
+        task.add_done_callback(direct_forward.log_task_failure)
+        return True
+
+    async def _deliver_to_thread_holder(
+        self, command: str, event: dict, source: SourceEvent
+    ) -> None:
+        channel, thread_ts, ts = source.channel_id, source.thread_ts, source.ts
+        # The eyes a turn's message wears. Beside the run, so a slow or failed
+        # reaction call holds up neither the command nor what follows it.
+        eyes = asyncio.create_task(self._react(channel, ts, RUNNING_EMOJI))
+        outcome, receipt = await thread_delivery.run(
+            command, channel=channel, thread_ts=thread_ts, ts=ts
+        )
+        if outcome == thread_delivery.DELIVERED:
+            self._processed_ts.add(ts)
+        await asyncio.wait({eyes}, timeout=thread_delivery.EYES_WAIT_S)
+        eyes.cancel()
+        logger.info("slack %s/%s: delivery of %s: %s", channel, thread_ts, ts, outcome)
+        if outcome == thread_delivery.DELIVERED:
+            await asyncio.gather(
+                self._unreact(channel, ts, RUNNING_EMOJI),
+                self._post_notice(channel, thread_ts, receipt),
+            )
+            return
+        # The same message again, down the path it took before this existed. Its
+        # turn takes the eyes over and removes them; with no turn (held by the
+        # reply limit, or it raised) they come off here.
+        turn = False
+        try:
+            await self._ingest_event({**event, thread_delivery.DONE_MARK: outcome})
+            turn = ts in self._processed_ts
+        finally:
+            if not turn:
+                await self._unreact(channel, ts, RUNNING_EMOJI)
+
     @property
     def _direct_forward_skip(self) -> set[str]:
         return self._senders(direct_forward.SKIP_SENDERS_SETTING, None)
@@ -5541,7 +5622,11 @@ class SlackFrontend(Frontend):
             logger.info(
                 "slack %s/%s: reply count reset via continue", channel, thread_ts
             )
-        elif self._reply_counts.get(session_id, 0) >= reply_soft_limit():
+        elif (
+            self._reply_counts.get(session_id, 0) >= reply_soft_limit()
+            # A reply that could not be delivered is relayed, never held.
+            and event.get(thread_delivery.DONE_MARK) != thread_delivery.FAILED
+        ):
             logger.info(
                 "slack %s/%s: reply soft-limit %d reached, gating message",
                 channel,
