@@ -1,0 +1,89 @@
+"""Hand an owner's reply to whoever holds its thread, through an operator command.
+
+A DM thread can belong to a long-running session elsewhere. Without this, a reply
+there starts a turn whose only work is to pass the reply on. With
+`slack.thread_delivery_command` set, the frontend gives the command three ids
+(channel, thread ts, message ts) and starts no turn when it reports delivery.
+
+The command gets no text: it reads the message at its source. Which threads are held
+is read from `slack.thread_delivery_claims`, a directory with one file per thread,
+named `*-<thread ts, dot as dash>.md`. Both settings are read for each message, so
+removing the command switches this off at once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import re
+from pathlib import Path
+
+from claude_on_the_fly import settings
+from claude_on_the_fly.processes import kill_process_group
+
+logger = logging.getLogger(__name__)
+
+COMMAND_SETTING = "SLACK_THREAD_DELIVERY_COMMAND"
+CLAIMS_SETTING = "SLACK_THREAD_DELIVERY_CLAIMS"
+TIMEOUT_S = 40.0
+EYES_WAIT_S = 2.0
+
+DELIVERED = "delivered"
+NOT_HELD = "not for the command"
+FAILED = "failed"
+NOT_HELD_EXIT = 3
+
+# On the copy of an event that comes back after a run: what the run came to.
+DONE_MARK = "cotf_thread_delivery"
+
+_TS = re.compile(r"\d+\.\d+")
+
+
+def command_for(thread_ts: str) -> str | None:
+    """The command, when the feature is on and a claim file names this thread."""
+    command = (settings.lookup(COMMAND_SETTING) or "").strip()
+    claims = (settings.lookup(CLAIMS_SETTING) or "").strip()
+    if not command or not claims or not _TS.fullmatch(thread_ts):
+        return None
+    name = f"*-{thread_ts.replace('.', '-')}.md"
+    try:
+        held = any(Path(claims).expanduser().glob(name))
+    except OSError as exc:
+        logger.error("thread delivery: could not read %s: %s", claims, exc)
+        return None
+    return command if held else None
+
+
+async def run(
+    command: str, *, channel: str, thread_ts: str, ts: str
+) -> tuple[str, str]:
+    """(outcome, receipt line). The receipt is empty unless it was delivered."""
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        logger.error("thread delivery: could not start the command: %s", exc)
+        return FAILED, ""
+    payload = json.dumps({"channel": channel, "thread_ts": thread_ts, "ts": ts})
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(payload.encode()), TIMEOUT_S)
+    except TimeoutError:
+        logger.error("thread delivery: no answer in %.0fs, killed", TIMEOUT_S)
+        await kill_process_group(proc)
+        return FAILED, ""
+    if proc.returncode == NOT_HELD_EXIT:
+        return NOT_HELD, ""
+    if proc.returncode == 0:
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            receipt = json.loads(out)["receipt"]
+            if isinstance(receipt, str) and receipt.strip():
+                return DELIVERED, receipt.strip()
+    logger.warning("thread delivery: the command failed (exit %s)", proc.returncode)
+    return FAILED, ""
