@@ -49,12 +49,8 @@ def frontend():
             }
         )
         mock_app.client.conversations_members = AsyncMock()
-        mock_app.client.conversations_replies = AsyncMock(
-            return_value={"messages": []}
-        )
-        mock_app.client.conversations_history = AsyncMock(
-            return_value={"messages": []}
-        )
+        mock_app.client.conversations_replies = AsyncMock(return_value={"messages": []})
+        mock_app.client.conversations_history = AsyncMock(return_value={"messages": []})
         mock_app_cls.return_value = mock_app
         fe = SlackFrontend(
             "xapp-tok",
@@ -108,11 +104,10 @@ def _raising_on(frontend, bad_ts: str):
 
 
 async def test_a_raising_replay_does_not_lose_the_later_messages(frontend):
-    session_id = _session_key("D1", ROOT)
     events = [_dm(_ts(1), "one"), _dm(_ts(2), "two"), _dm(_ts(3), "three")]
     seen = _raising_on(frontend, _ts(2))
 
-    await frontend._replay_gated(session_id, "D1", events)
+    await frontend._replay_gated("D1", events)
 
     # Every popped event was handled: the third still reached the handler.
     assert seen == [_ts(1), _ts(2), _ts(3)]
@@ -137,15 +132,13 @@ async def test_a_raising_replay_via_the_button_still_finishes_the_tap(frontend):
 
 
 async def test_a_raising_replay_is_logged(frontend, caplog):
-    session_id = _session_key("D1", ROOT)
     _raising_on(frontend, _ts(1))
 
     with caplog.at_level(logging.ERROR, logger="claude_on_the_fly.slack"):
-        await frontend._replay_gated(session_id, "D1", [_dm(_ts(1), "one")])
+        await frontend._replay_gated("D1", [_dm(_ts(1), "one")])
 
     assert any(
-        _ts(1) in r.getMessage() and r.levelno >= logging.ERROR
-        for r in caplog.records
+        _ts(1) in r.getMessage() and r.levelno >= logging.ERROR for r in caplog.records
     )
 
 
@@ -220,9 +213,8 @@ def _job_on(frontend) -> MagicMock:
 
 async def test_a_held_job_trigger_replays_as_text_not_a_job(frontend):
     queue = _job_on(frontend)
-    session_id = _session_key("D1", ROOT)
 
-    await frontend._replay_gated(session_id, "D1", [_dm(_ts(1), "$job do it")])
+    await frontend._replay_gated("D1", [_dm(_ts(1), "$job do it")])
 
     queue.enqueue.assert_not_called()
     frontend._on_message.assert_awaited_once()
@@ -235,11 +227,10 @@ async def test_a_held_job_trigger_kept_after_a_failure_never_runs_as_a_job(
     at construction, so the reachable route is the failed-event store: a
     replay that raised is kept on disk and replayed after a restart that may
     have switched the trigger on."""
-    session_id = _session_key("D1", ROOT)
     real = frontend._process_event
     _raising_on(frontend, _ts(1))
     with contextlib.suppress(RuntimeError):
-        await frontend._replay_gated(session_id, "D1", [_dm(_ts(1), "$job do it")])
+        await frontend._replay_gated("D1", [_dm(_ts(1), "$job do it")])
     assert [e["ts"] for e in frontend._failed_events.pending()] == [_ts(1)]
 
     frontend._process_event = real

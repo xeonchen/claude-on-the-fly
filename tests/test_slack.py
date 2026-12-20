@@ -1863,9 +1863,7 @@ class TestSendProgressOwnerOnlyDm:
 
         frontend._app.client.chat_postMessage.assert_not_awaited()
 
-    async def test_a_dm_a_non_owner_can_read_gets_no_progress(
-        self, frontend, caplog
-    ):
+    async def test_a_dm_a_non_owner_can_read_gets_no_progress(self, frontend, caplog):
         session_id = _seed_progress_route(frontend, "im")
         self._stub_is_shared(frontend, True)
 
@@ -1924,9 +1922,7 @@ class TestSendProgressRealRooms:
     async def test_a_colleagues_dm_gets_no_progress_without_hold_rules(
         self, frontend, caplog
     ):
-        session_id = self._room(
-            frontend, members=[self.COLLEAGUE], owners=[self.OWNER]
-        )
+        session_id = self._room(frontend, members=[self.COLLEAGUE], owners=[self.OWNER])
 
         with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
             await frontend.send_progress(session_id, "working")
@@ -1938,9 +1934,7 @@ class TestSendProgressRealRooms:
         assert "readable by a non-owner" in omitted[0]
 
     async def test_a_colleagues_dm_on_a_tap_turn_gets_no_progress(self, frontend):
-        session_id = self._room(
-            frontend, members=[self.COLLEAGUE], owners=[self.OWNER]
-        )
+        session_id = self._room(frontend, members=[self.COLLEAGUE], owners=[self.OWNER])
         frontend._in_flight[session_id] = ("C1", "10.0")
         frontend._tap_turns[("C1", "10.0")] += 1
 
@@ -5858,23 +5852,18 @@ class TestSuggestionActions:
         assert frontend._pending_msg[chat_id] == deque([("C1", "99.1")])
         assert frontend._pending_reply_suppressed[chat_id] == deque([False])
 
-    async def test_a_silenced_presser_gets_the_mark_and_the_turn_names_its_message(
-        self, frontend
-    ):
-        """Ticket a4e0: the tap's mark was hard-coded False, so a silenced
-        sender's press was answered in the room."""
-        frontend._pinned_silent_sender_ids = {"U_ALLOWED"}
+    async def test_a_tap_names_its_message_for_the_turn(self, frontend):
+        """The turn carries a reference to the menu it answers, unsilenced: a
+        silenced presser's tap never gets this far."""
         frontend._sessions[_session_key("C1", "t1")] = ("C1", "t1")
         frontend._app.client.chat_update = AsyncMock()
 
         await frontend._on_suggestion_action(self._tap())
 
         chat_id = frontend._session_id_for(self._tap())
-        assert frontend._pending_reply_suppressed[chat_id] == deque([True])
-        # Since 1db4 the reference carries the mark too, so it survives the
-        # thread's eviction past the session cap.
+        assert frontend._pending_reply_suppressed[chat_id] == deque([False])
         assert frontend._on_message.await_args.kwargs["message"] == _message_ref(
-            "C1", "99.1", silenced=True
+            "C1", "99.1"
         )
 
     async def test_spent_menus_cap_evicts_the_oldest(self, frontend):
@@ -6003,7 +5992,7 @@ class TestSuggestionDenyTap:
         frontend._on_message.assert_awaited_once()
         update = frontend._app.client.chat_update.await_args.kwargs
         status = next(b for b in update["blocks"] if b["type"] == "context")
-        assert status["elements"][0]["text"] == "✓ R12-ABCD-3X4"
+        assert status["elements"][0]["text"] == "✓ R12-ABCD-3X4 (hoss)"
 
 
 class TestSuggestionTapProvenance:
@@ -6095,9 +6084,7 @@ class TestContinueAction:
         )
         # The stored events are what get replayed. The newest one's timestamp
         # names the lock to take off, and the events carry the messages.
-        frontend._replay_gated.assert_awaited_once_with(
-            session_id, "C1", [self._gated()]
-        )
+        frontend._replay_gated.assert_awaited_once_with("C1", [self._gated()])
 
     async def test_tap_replays_the_dropped_message(self, frontend):
         """The button's promise is that the message was not lost."""
@@ -9288,23 +9275,21 @@ class TestButtonPressLedger:
 
         [line] = self._lines()
         kwargs = frontend._on_message.await_args.kwargs
-        assert kwargs == {
-            "press": ButtonPress(
-                press_id=line["press_id"],
-                user="U_ALLOWED",
-                display="hoss",
-                channel_id="C1",
-                thread_ts="t1",
-                menu_ts="99.1",
-                pressed_ts="100.2",
-                label="alpha?",
-            )
-        }
+        assert kwargs["press"] == ButtonPress(
+            press_id=line["press_id"],
+            user="U_ALLOWED",
+            display="hoss",
+            channel_id="C1",
+            thread_ts="t1",
+            menu_ts="99.1",
+            pressed_ts="100.2",
+            label="alpha?",
+        )
 
     async def test_an_unrecorded_press_is_not_vouched_for(self, frontend):
         with patch.object(frontend, "_record_press", return_value=False):
             await frontend._on_suggestion_action(self._press())
-        assert frontend._on_message.await_args.kwargs == {"press": None}
+        assert frontend._on_message.await_args.kwargs["press"] is None
 
     async def test_the_presser_comes_from_the_payload_user(self, frontend):
         # The menu is ours (its bot_id is this app's), but neither the
@@ -9319,6 +9304,11 @@ class TestButtonPressLedger:
 
     async def test_a_disallowed_presser_writes_no_line(self, frontend):
         await frontend._on_suggestion_action(self._press(user_id="U_STRANGER"))
+        assert self._lines() == []
+        frontend._on_message.assert_not_awaited()
+
+    async def test_a_denied_press_writes_no_line(self, frontend, deny_file):
+        await frontend._on_suggestion_action(self._press(label="R12-ABCD-3X4"))
         assert self._lines() == []
         frontend._on_message.assert_not_awaited()
 
@@ -10157,8 +10147,8 @@ class TestSilentSendersAreHeardNotAnswered:
             return await real(*args, **kwargs)
 
         fe._identify_session = fails_once
-        with pytest.raises(RuntimeError):
-            await fe._replay_gated("C1", [gated])
+        # Logged and stored rather than raised, so the rest of a backlog runs.
+        await fe._replay_gated("C1", [gated])
         fe._on_message.assert_not_awaited()
 
         await fe._replay_failed_events()
@@ -10618,7 +10608,7 @@ async def test_a_manual_compact_queued_first_leaves_a_silent_reply_unposted(fron
 
     with patch.object(owner, "_process_with_account", side_effect=run):
         await owner.on_compact(chat)
-        await owner.on_message(chat, "alert")
+        await owner.on_message(chat, "alert", message=_message_ref("D1", "2.0"))
         await owner._running[chat]
 
     frontend._app.client.chat_postMessage.assert_not_awaited()
@@ -10747,6 +10737,9 @@ class TestOwnerSenders:
             "ts": ts,
             "text": text,
         }
+
+    # A trusted bot's `$` commands are plain text unless its policy grants them.
+    _COMMANDS = {"B_TRUSTED": {"mode": "all", "allow_commands": True}}
 
     @staticmethod
     def _bot_post(bot_id: str, text: str, ts: str = "123.45") -> dict:
@@ -10877,7 +10870,7 @@ class TestOwnerSenders:
         assert queue.jobs == []
         fe._on_message.assert_not_awaited()
         assert self._posted_texts(fe) == [self.NOTICE]
-        assert "123.45" in fe._processed_ts
+        assert fe._is_processed("D1", "123.45")
         # The refusal is on the catch-up record too, or a reconnect re-ingests it
         # and the sender gets the notice twice.
         assert fe._active_channels.get("D1") == "123.45"
@@ -10930,6 +10923,7 @@ class TestOwnerSenders:
         await fe._on_replay_action(
             {
                 "user": {"id": "U_OTHER"},
+                "channel": {"id": "C1"},
                 "actions": [{"value": "C1|t1"}],
                 "response_url": "",
             }
@@ -10982,9 +10976,15 @@ class TestOwnerSenders:
         assert fe._owner_list_in_force is True
         for sender in ("U_OTHER", "U_OWNER"):
             assert fe._is_owner(sender) is False
-        await fe._ingest_event(self._dm("U_OTHER", "$job go"))
+        # A file strict settings refuse stops the message before the gate; any
+        # other unusable list reaches it and is told no.
+        refused = False
+        try:
+            await fe._ingest_event(self._dm("U_OTHER", "$job go"))
+        except settings.SettingsError:
+            refused = True
         assert queue.jobs == []
-        assert self._posted_texts(fe) == [self.NOTICE]
+        assert self._posted_texts(fe) == ([] if refused else [self.NOTICE])
         assert fe._describe_owner_senders() == "<nobody: unusable>"
         errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
         assert any("nobody is owner" in message for message in errors)
@@ -11086,15 +11086,17 @@ class TestOwnerSenders:
         reply budget, so a bot that answers what it sees would loop with it unbounded.
         """
         queue = _FakeJobQueue()
-        fe = self._frontend(queue=queue, allowed_bot_ids={"B_TRUSTED"})
+        fe = self._frontend(
+            queue=queue, allowed_bot_ids={"B_TRUSTED"}, bot_policies=self._COMMANDS
+        )
         await fe._ingest_event(self._bot_post("B_TRUSTED", "$job go"))
         assert queue.jobs == []
         fe._on_message.assert_not_awaited()
         fe._app.client.chat_postMessage.assert_not_awaited()
-        assert "123.45" in fe._processed_ts
+        assert fe._is_processed("C1", "123.45")
 
     async def test_a_bot_with_a_user_field_is_refused_without_a_notice(self):
-        """An app's own bot user takes the person path but is still a bot."""
+        """An app's own bot user is a bot, whatever user id its post names."""
         queue = _FakeJobQueue()
         fe = self._frontend(queue=queue)
         event = self._dm("U_OTHER", "$job go")
@@ -11102,12 +11104,14 @@ class TestOwnerSenders:
         await fe._ingest_event(event)
         assert queue.jobs == []
         fe._app.client.chat_postMessage.assert_not_awaited()
-        assert "123.45" in fe._processed_ts
 
     async def test_a_listed_bot_queues_a_job(self):
         queue = _FakeJobQueue()
         fe = self._frontend(
-            owners={"B_TRUSTED"}, queue=queue, allowed_bot_ids={"B_TRUSTED"}
+            owners={"B_TRUSTED"},
+            queue=queue,
+            allowed_bot_ids={"B_TRUSTED"},
+            bot_policies=self._COMMANDS,
         )
         await fe._ingest_event(self._bot_post("B_TRUSTED", "$job go"))
         assert [job.prompt for job in queue.jobs] == ["go"]
@@ -11182,6 +11186,77 @@ class TestOwnerSenders:
         await fe._on_approval_action(self._click("U_OWNER", action_id))
         assert future.result() is granted
 
+    @pytest.mark.parametrize(
+        "approvers",
+        [
+            "",
+            "  approvers: []\n",
+            "  approvers: [U_OTHER]\n",
+            "  approvers: [U_OTHER, U_OWNER]\n",
+            "  approvers: '*'\n",
+        ],
+        ids=["unset", "empty", "colleague", "both", "malformed"],
+    )
+    @pytest.mark.parametrize(
+        ("action_id", "granted"), [("cotf-grant", True), ("cotf-deny", False)]
+    )
+    async def test_only_the_owner_approves_whatever_approvers_says(
+        self, tmp_path, monkeypatch, approvers, action_id, granted
+    ):
+        """An allowed colleague is refused and the owner accepted, with the whole
+        decision read from the settings file. `approvers` unset would otherwise
+        default to every named allowed sender."""
+        fe = self._unpinned(
+            self._frontend(),
+            tmp_path,
+            monkeypatch,
+            "slack:\n  allowed_senders: [U_OWNER, U_OTHER]\n"
+            f"  owner_senders: [U_OWNER]\n{approvers}",
+        )
+        assert fe._is_allowed("U_OTHER")
+        assert fe._approver_ids() == {"U_OWNER"}
+        future = asyncio.get_running_loop().create_future()
+        fe._pending_approvals["abc"] = future
+        await fe._on_approval_action(self._click("U_OTHER", action_id))
+        assert not future.done(), "a colleague decided the prompt"
+        await fe._on_approval_action(self._click("U_OWNER", action_id))
+        assert future.result() is granted
+
+    @pytest.mark.parametrize("owners", ["", " []", " ['*']", " {U_OWNER: true}"])
+    async def test_an_unusable_owner_list_approves_nobody(
+        self, tmp_path, monkeypatch, owners
+    ):
+        fe = self._unpinned(
+            self._frontend(),
+            tmp_path,
+            monkeypatch,
+            "slack:\n  allowed_senders: [U_OWNER, U_OTHER]\n"
+            f"  approvers: [U_OTHER, U_OWNER]\n  owner_senders:{owners}\n",
+        )
+        assert fe._approver_ids() == set()
+        future = asyncio.get_running_loop().create_future()
+        fe._pending_approvals["abc"] = future
+        for sender in ("U_OTHER", "U_OWNER"):
+            with contextlib.suppress(settings.SettingsError):
+                await fe._on_approval_action(self._click(sender))
+        assert not future.done()
+
+    async def test_the_click_asks_the_owner_list_itself(self):
+        """Even with approver rules that let everyone through."""
+        fe = self._frontend()
+        fe._is_approver = MagicMock(return_value=True)
+        future = asyncio.get_running_loop().create_future()
+        fe._pending_approvals["abc"] = future
+        await fe._on_approval_action(self._click("U_OTHER"))
+        assert not future.done()
+        await fe._on_approval_action(self._click("U_OWNER"))
+        assert future.result() is True
+
+    async def test_a_blocked_owner_approves_nothing(self):
+        fe = self._frontend()
+        fe._pinned_blocked_senders = {"U_OWNER"}
+        assert fe._is_approver("U_OWNER") is False
+
     # --- what stays on `_is_allowed` ---
 
     async def test_an_ordinary_message_from_a_non_owner_still_triggers(self):
@@ -11220,6 +11295,7 @@ class TestOwnerSenders:
         frontend._reply_counts[_session_key("C1", "t1")] = 7
         body = {
             "user": {"id": "U_ALLOWED"},
+            "channel": {"id": "C1"},
             "actions": [{"value": value}],
             "response_url": "",
         }
@@ -11241,7 +11317,12 @@ class TestOwnerSenders:
         """`_is_allowed` answers no for a `B…` id, since bots live on a list of their
         own, so the `$job` site must not take that answer as a refusal."""
         queue = _FakeJobQueue()
-        fe = self._frontend(owners=set(), queue=queue, allowed_bot_ids={"B_TRUSTED"})
+        fe = self._frontend(
+            owners=set(),
+            queue=queue,
+            allowed_bot_ids={"B_TRUSTED"},
+            bot_policies=self._COMMANDS,
+        )
         assert fe._is_allowed("B_TRUSTED") is False
         await fe._ingest_event(self._bot_post("B_TRUSTED", "$job go"))
         assert [job.prompt for job in queue.jobs] == ["go"]
@@ -11716,11 +11797,16 @@ class TestSuggestionsOnlyInTheOwnersDm:
         frontend._pinned_owner_sender_ids = {"U_OWN"}
         client = frontend._app.client
         client.chat_postMessage.return_value = {"ok": True, "ts": "9.9"}
+        client.chat_update = AsyncMock(return_value={"ok": True, "ts": "9.9"})
         client.conversations_open = AsyncMock(return_value={"channel": {"id": "D_OWN"}})
 
     @staticmethod
     def _labels(frontend) -> list[str]:
-        blocks = frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+        # The reply posts without its menu; the buttons go on by an edit.
+        edit = frontend._app.client.chat_update.call_args
+        blocks = edit.kwargs["blocks"] if edit is not None else []
+        posted = frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+        assert not any(block["type"] == "actions" for block in posted)
         return [
             element["text"]["text"]
             for block in blocks

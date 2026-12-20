@@ -12,6 +12,7 @@ import signal
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -592,6 +593,8 @@ class SessionEgress:
         *,
         ask: bool | None = None,
         global_budget: GlobalApprovalBudget | None = None,
+        is_busy: Callable[[int], bool] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._frontend = frontend
         # One ask budget for the whole daemon, shared with the route
@@ -605,10 +608,10 @@ class SessionEgress:
         self._ask = ask
         self._proxies: dict[int, tuple[str, egress.EgressProxy]] = {}
         self._asks: dict[int, bool] = {}
+        self._eviction = _ListenerEviction(is_busy=is_busy, clock=clock, label="egress")
 
     def _current_ask(self) -> bool:
         return sandbox.egress_asks() if self._ask is None else self._ask
-        self._eviction = _ListenerEviction(is_busy=is_busy, clock=clock, label="egress")
 
     def bind_is_busy(self, is_busy: Callable[[int], bool]) -> None:
         """Say which chats have a turn running, so their proxies are kept.
@@ -640,6 +643,7 @@ class SessionEgress:
             list(self._proxies), keep=keep, idle_after=idle_after
         ):
             released.append((chat_id, self._proxies.pop(chat_id)[1]))
+            self._asks.pop(chat_id, None)
             self._eviction.forget(chat_id)
         if released:
             await _finish_even_if_cancelled(self._stop_released(released))
@@ -680,11 +684,13 @@ class SessionEgress:
         # map, so releasing here keeps it bounded by the chats in use.
         await self._release_idle(keep=chat_id)
         if existing is not None:
-            # Session changed under this chat: the old grants died with it. Out of
+            # Session changed under this chat, or sandbox.egress moved between
+            # gated and open: the old grants died with the old proxy. Out of
             # the map before the stop, so a failed start below cannot leave a
             # stopped proxy there for a later eviction to trip on.
             if self._proxies.get(chat_id) is existing:
                 del self._proxies[chat_id]
+                self._asks.pop(chat_id, None)
             await existing[1].stop()
             logger.info("egress: chat %s proxy replaced, grants dropped", chat_id)
         # Both the proxy and its grant store carry the chat label, so every gate
@@ -707,7 +713,6 @@ class SessionEgress:
             tunnel_max_bytes=tunnel_max_bytes,
             **egress.configured_session_limits(),
         )
-        proxy = egress.EgressProxy(approvals, label=label, ask=self._ask)
         try:
             await proxy.start()
         except BaseException:
@@ -766,6 +771,8 @@ class SessionPermissions:
         self,
         frontend: Frontend,
         platform: str,
+        brokerd_client: object = None,
+        global_budget: GlobalApprovalBudget | None = None,
         *,
         is_busy: Callable[[int], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -1437,6 +1444,7 @@ class Orchestrator:
         *,
         source_event: SourceEvent | None = None,
         press: ButtonPress | None = None,
+        unmarked: bool = False,
         message: str = "",
     ) -> None:
         logger.debug("on_message: chat_id=%s text=%s", chat_id, logs.redact(text))
@@ -1459,18 +1467,31 @@ class Orchestrator:
             # went out (ticket a4e0, 2026-11-05). Its outcome goes to the log
             # and the event log; the message's hourglass covers the wait.
             logger.info("on_message: chat_id=%s auto-compacting first", chat_id)
-            await self._enqueue(chat_id, Turn("", compact=True, background=True))
+            await self._enqueue(
+                chat_id, Turn("", compact=True, background=True, unmarked=True)
+            )
         await self._enqueue(
             chat_id,
-            Turn(text, source_event=source_event, press=press, message=message),
+            Turn(
+                text,
+                source_event=source_event,
+                press=press,
+                unmarked=unmarked,
+                message=message,
+            ),
         )
 
     async def on_compact(self, chat_id: int, *, message: str = "") -> None:
         """Queue a compaction for this chat. Runs in FIFO order like any turn.
 
         `message` is the frontend's reference to the message that asked for it
-        (a typed `$compact`), or "" when none did."""
-        await self._enqueue(chat_id, Turn("", compact=True, message=message))
+        (a typed `$compact`), or "" when none did. Without one the turn is
+        unmarked, so its start cannot take the next message's reaction and its
+        reply-suppression flag.
+        """
+        await self._enqueue(
+            chat_id, Turn("", compact=True, unmarked=not message, message=message)
+        )
 
     def current_profile(
         self, chat_id: int, *, persist: bool = False
@@ -1873,7 +1894,9 @@ class Orchestrator:
                 if turn.unmarked:
                     await self._frontend.notify_unmarked_start(chat_id)
                 else:
-                    await self._frontend.notify_start(chat_id)
+                    # Always says which message, "" included: a turn that answers
+                    # none must not be paired with the next message in line.
+                    await self._frontend.notify_start(chat_id, message=turn.message)
             policy = sandbox_routes.policy()
             channel, _ = self._frontend.account_subjects(chat_id)
             mode = policy.chat(self._platform, channel)
@@ -1987,11 +2010,39 @@ class Orchestrator:
             self._journal.forget(turn.journal_id)
             # Not from a background turn, like the other error replies: it
             # started no `notify_start`, so no mark withholds the post, and a
-            # compaction nobody asked for has nobody to tell (ticket a4e0).
+            # compaction nobody asked for has nobody to tell.
             if not turn.background:
                 await self._frontend.send(
-                    chat_id, Response(body=f"Account selection failed: {exc}")
+                    chat_id,
+                    Response(body=_public_error("Account selection failed", exc)),
                 )
+            return
+        # Outside the try: TimeoutError is an OSError, and a turn that fails
+        # after selection belongs to _drain, which parks it for recovery. Caught
+        # here, it would read as a selection failure and lose its journal entry.
+        with accounts.use(account, mode=profile.mode):
+            await self._process_turn(chat_id, turn, profile)
+
+    async def _intake_dispatched(self, chat_id: int, turn: Turn) -> bool:
+        """Offer a queued turn to the intake hooks; True when one took it.
+
+        "pending" keeps the journal entry for the hook's own recovery; "done"
+        forgets it. Either way no agent runs here. The route is the journaled
+        one, or None when the entry is gone, which a hook may refuse.
+        """
+        if self._intake.empty or turn.compact:
+            return False
+        route = next(
+            (e.route for e in self._journal.pending() if e.turn_id == turn.journal_id),
+            None,
+        )
+        taken = await self._intake.dispatch(chat_id, turn, route)
+        if taken is None:
+            return False
+        self._journal.mark_dispatched(turn.journal_id)
+        if taken == "done":
+            self._journal.forget(turn.journal_id)
+        return True
 
     async def _process_turn(
         self, chat_id: int, turn: Turn, profile: agent.AgentProfile
@@ -2825,6 +2876,18 @@ class Orchestrator:
             await self._replay_chat(chat_id, entries)
         return len(replay), len(nudge)
 
+    async def recovery_tick(self) -> None:
+        """One idle-loop pass of the recovery hooks, skipping busy chats."""
+        if self._recovery.empty or self._recovery_lock.locked():
+            return
+        async with self._recovery_lock:
+            busy = {chat for chat in self._running if self.is_busy(chat)}
+
+            async def hand_back(entry: PendingTurn) -> None:
+                await self._replay_chat(entry.chat_id, [entry])
+
+            await self._recovery.tick(self._journal, hand_back, busy)
+
     def _restore_chat(self, entry: PendingTurn) -> str:
         """Put back what a replay or a nudge needs before it can be delivered.
 
@@ -2840,7 +2903,14 @@ class Orchestrator:
         Returns the frontend's reference to that message, "" when there is
         none, for the replayed turn to carry to `notify_start`.
         """
-        message = self._frontend.restore_route(entry.chat_id, entry.route)
+        route = entry.route
+        if entry.source_event and route.get("message_ts"):
+            route = dict(
+                route,
+                replay_user=entry.source_event.user,
+                replay_bot=entry.source_event.bot_id,
+            )
+        message = self._frontend.restore_route(entry.chat_id, route)
         if entry.session:
             self._session_counters[entry.chat_id] = entry.session
         return message if isinstance(message, str) else ""
@@ -2850,7 +2920,15 @@ class Orchestrator:
         try:
             # A notice is not another queued turn. Restore its destination and
             # session without appending a reaction target that will never run.
-            if entry.route.get("suppress_reply"):
+            # A silenced turn gets none. Both keys: `reply_suppressed` is what
+            # earlier builds of this branch journaled.
+            if entry.route.get(
+                "suppress_reply", entry.route.get("reply_suppressed") is True
+            ):
+                logger.info(
+                    "resume: offer-back omitted for silenced sender in chat_id=%s",
+                    entry.chat_id,
+                )
                 return
             route = dict(entry.route)
             route.pop("message_ts", None)
@@ -3207,6 +3285,9 @@ async def run(frontend: Frontend, platform: str) -> None:
     # `sandbox.enabled()` meant the one deployment shape that most needs the
     # diagnostics was the shape that never got them.
     settings.check_operator_settings()
+    # Load the suggestion deny rule now, so a broken file is named at boot rather
+    # than at the first tap that it refuses.
+    suggestion_deny.current()
     # Right after the file is checked, before any service starts: a configured
     # hook that does not load stops startup here rather than run without it.
     hook_context = extensions.ExtensionContext(platform=platform, frontend=frontend)
@@ -3234,9 +3315,6 @@ async def _run_with_hooks(
     recovery_hooks: extensions.Hooks,
 ) -> None:
     """The daemon body once the hooks are loaded and started."""
-    # Load the suggestion deny rule now, so a broken file is named at boot rather
-    # than at the first tap that it refuses.
-    suggestion_deny.current()
 
     # Heartbeat freshness is not an atomic startup guard: two daemons can both
     # pass it before either writes. Claim ownership before sweeping orphaned

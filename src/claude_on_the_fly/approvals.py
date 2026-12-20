@@ -690,7 +690,7 @@ def gate_from_frontend(frontend: object, chat_id: int | None = None) -> Approval
     question, but *who may answer* stays an authorization question the frontend
     enforces separately. Posting into a shared channel is therefore safe; every
     frontend re-checks the clicker against who may answer there (Slack: owner_senders
-    when set, otherwise its allowed senders).
+    when set, otherwise `slack.approvers`).
     """
     asker = getattr(frontend, "ask_approval", None)
     if asker is None:

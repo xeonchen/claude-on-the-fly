@@ -126,7 +126,11 @@ def source_event_note(
     payload = event.payload(replayed=replayed) if event is not None else None
     if press is not None:
         rules = _PRESS_RULES
-        payload = {"button_press": {**asdict(press), "is_replayed": replayed}}
+        # Beside the event, not instead of it: ours says how the turn came about.
+        payload = {
+            **(payload or {}),
+            "button_press": {**asdict(press), "is_replayed": replayed},
+        }
     encoded = json.dumps(payload, ensure_ascii=True)
     # A message containing a closing tag must not escape its JSON string into
     # prompt grammar. Decode JSON to recover the exact original Slack text.

@@ -508,6 +508,7 @@ async def test_the_silenced_auto_deny_is_not_logged_as_an_operator_no(caplog):
 
 async def test_an_ordinary_turn_still_gets_its_approval_card():
     fe = await _started_turn(SPEAKER)
+    fe._pinned_approver_ids = {SPEAKER}  # a `*` allowlist names no approver
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(fe.ask_approval(_approval(), SESSION), 0.2)
@@ -560,7 +561,9 @@ async def test_an_ordinary_turn_is_still_offered_back():
     after = await _offered_back(SPEAKER)
 
     posts = _posts(after)
-    assert len(posts) == 1 and "the private text" in posts[0]
+    # A fixed notice: the parked text is never quoted back into the room.
+    assert len(posts) == 1 and "stopped retrying" in posts[0]
+    assert "the private text" not in posts[0]
 
 
 # ---------------------------------------------------------------------------
@@ -695,13 +698,19 @@ def _tap(user: str, ts: str = "1790000000.000500") -> dict:
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
-async def test_a_silenced_tap_is_still_charged_to_the_thread_budget(user):
+async def test_a_silenced_tap_is_dropped_and_an_ordinary_one_is_charged(user):
+    """A silenced presser's tap runs nothing, charges nothing and leaves the
+    menu as it was; anyone else's is a turn like any other."""
     fe, _ = _commanded(user)
 
     await fe._on_suggestion_action(_tap(user))
 
-    fe._on_message.assert_awaited_once()
-    assert fe._reply_counts.get(SESSION, 0) == 1
+    ran = 0 if user == SILENT else 1
+    assert fe._on_message.await_count == ran
+    assert fe._reply_counts.get(SESSION, 0) == ran
+    assert len(fe._spent_menus) == ran
+    if user == SILENT:
+        assert _posts(fe) == []
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
@@ -732,7 +741,7 @@ async def test_a_duplicate_tap_from_a_silenced_sender_gets_no_ephemeral(user):
     await fe._on_suggestion_action(_tap(user))
     await fe._on_suggestion_action(_tap(user))
 
-    assert fe._on_message.await_count == 1
+    assert fe._on_message.await_count == (0 if user == SILENT else 1)
     sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
     if user == SILENT:
         assert sent == []
@@ -752,7 +761,7 @@ async def test_a_ledger_failure_from_a_silenced_sender_gets_no_ephemeral(user):
     with patch.object(PressLedger, "append", side_effect=OSError("disk full")):
         await fe._on_suggestion_action(_tap(user))
 
-    assert fe._on_message.await_count == 1
+    assert fe._on_message.await_count == (0 if user == SILENT else 1)
     sent = [call.args[1] for call in fe._respond_ephemeral.await_args_list]
     if user == SILENT:
         assert sent == []
@@ -939,21 +948,6 @@ async def test_a_running_silenced_turn_keeps_its_mark_across_eviction():
     assert _posts(fe) == []
 
 
-async def test_a_queued_silenced_tap_keeps_its_mark_across_eviction():
-    """The tap path queues its turn the way a typed message does, so its
-    reference has to carry the mark too."""
-    fe, _ = _commanded(SILENT)
-    await fe._on_suggestion_action(_tap(SILENT))
-    message = fe._on_message.await_args.kwargs["message"]
-
-    fe._forget_session(SESSION)
-    fe._remember_session(SESSION, ROOM, THREAD)
-    await fe.notify_start(SESSION, message=message)
-    await fe.send(SESSION, Response(body="silenced answer"))
-
-    assert _posts(fe) == []
-
-
 async def test_an_ordinary_turn_still_answers_after_eviction():
     fe = _frontend()
     fe._on_message = AsyncMock()
@@ -1018,6 +1012,7 @@ async def test_a_silenced_turn_evicted_by_the_session_cap_posts_nothing(monkeypa
 def _continue_tap(user: str) -> dict:
     return {
         "user": {"id": user},
+        "channel": {"id": ROOM},
         "actions": [{"value": f"{ROOM}|{THREAD}"}],
         "response_url": "",
     }
@@ -1027,20 +1022,20 @@ def _dispatched(fe: SlackFrontend) -> list[str]:
     return [call.args[1] for call in fe._on_message.await_args_list]
 
 
-async def test_a_silenced_continue_sends_no_prefix_to_the_agent():
+async def test_a_silenced_continue_is_dropped_whole():
+    """It is a command like the others: the text after it goes with it."""
     fe, _ = _commanded(SILENT)
 
     await fe._ingest_event(_event(SILENT, "1790000000.000200", "$continue hello"))
 
-    assert len(_dispatched(fe)) == 1
-    assert "hello" in _dispatched(fe)[0]
-    assert "$continue" not in _dispatched(fe)[0]
+    assert _dispatched(fe) == []
+    assert _posts(fe) == []
 
 
 async def test_a_silenced_message_replayed_by_continue_sends_no_prefix():
     """The Continue button replays every gated event as typed, with no prefix of
-    its own (1db4 Critic r1 MED-1). A silenced sender's typed `$continue` is a
-    command word, not something it said: the agent gets the text after it."""
+    its own (1db4 Critic r1 MED-1). A silenced sender's typed `$continue` was
+    dropped when it came in, so it is not in the backlog."""
     from claude_on_the_fly.slack import reply_soft_limit
 
     fe, _ = _commanded(SILENT)
@@ -1053,8 +1048,8 @@ async def test_a_silenced_message_replayed_by_continue_sends_no_prefix():
     await fe._on_continue_action(_continue_tap(SPEAKER))
 
     sent = _dispatched(fe)
-    assert len(sent) == 2
-    assert "fyi one" in sent[0] and "fyi two" in sent[1]
+    assert len(sent) == 1
+    assert "fyi one" in sent[0]
     assert not any("$continue" in text for text in sent)
 
 
@@ -1319,12 +1314,12 @@ async def test_a_replayed_continue_from_a_since_unsilenced_sender_keeps_the_back
 
     with patch.object(fe, "_schedule_reply_limit_warning"):
         await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "owner first"))
-        await fe._ingest_event(_event(SILENT, "1790000000.000300", "$continue later"))
+        # Put in by hand: a silenced sender's `$continue` is dropped on the way
+        # in, so only an event held by an earlier build can be one.
+        fe._gated_msgs[SESSION].append(
+            _event(SILENT, "1790000000.000300", "$continue later")
+        )
         fe._on_message.assert_not_awaited()
-        assert [e["ts"] for e in fe._gated_msgs[SESSION]] == [
-            "1790000000.000200",
-            "1790000000.000300",
-        ]
         # Unsilenced before anyone presses Continue.
         fe._pinned_silent_sender_ids = set()
 
