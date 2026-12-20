@@ -4906,10 +4906,11 @@ class SlackFrontend(Frontend):
         eyes.cancel()
         logger.info("slack %s/%s: delivery of %s: %s", channel, thread_ts, ts, outcome)
         if outcome == thread_delivery.DELIVERED:
-            await asyncio.gather(
-                self._unreact(channel, ts, RUNNING_EMOJI),
-                self._post_notice(channel, thread_ts, receipt),
-            )
+            if receipt:  # without one the eyes stay, for the command's side to remove
+                await asyncio.gather(
+                    self._unreact(channel, ts, RUNNING_EMOJI),
+                    self._post_notice(channel, thread_ts, receipt),
+                )
             return
         # The same message again, down the path it took before this existed. Its
         # turn takes the eyes over and removes them; with no turn (held by the

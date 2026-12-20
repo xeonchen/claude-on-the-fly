@@ -709,9 +709,10 @@ slack:
   # direct_forward_skip_senders: [U012ABCDEF]
   # Hand an owner's reply in a DM thread that another program holds to this command,
   # instead of starting a turn. A thread is held when the claims directory has a file
-  # named `*-<thread ts, dot as dash>.md`. The command gets {channel, thread_ts, ts} as
-  # JSON on stdin, never the text. Exit 0: delivered, and stdout is {"receipt": "..."},
-  # which is posted in the thread. Exit 3: not for it, and the turn starts as usual. Any
+  # named `*-<thread ts, dot as dash>.md`. The command gets {channel, thread_ts, ts,
+  # eyes_can_stay} as JSON on stdin, never the text. Exit 0: delivered, and stdout is
+  # {"receipt": "..."}, which is posted in the thread, or {"eyes_stay": true}: nothing is
+  # posted and the message keeps its :eyes: until your side removes them. Exit 3: not for it, and the turn starts as usual. Any
   # other exit, or none within 40 seconds: the turn starts, reply limit aside. Removing
   # the command switches this off from the next message, with no restart.
   # thread_delivery_command: /path/to/deliver-script

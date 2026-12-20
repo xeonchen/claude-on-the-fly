@@ -104,6 +104,7 @@ async def test_delivered_posts_the_receipt_and_starts_no_turn(fe, command, tmp_p
         "channel": "D1",
         "thread_ts": ROOT,
         "ts": event["ts"],
+        "eyes_can_stay": True,
     }
     await _ingest(fe, event)  # a catch-up copy, later
     assert _posts(fe) == ["got it"]
@@ -117,7 +118,14 @@ async def test_two_in_a_row_are_both_delivered(fe, command):
 
 
 @pytest.mark.parametrize(
-    "body", ["exit 1", "echo not-json", """echo '{"receipt":""}'"""]
+    "body",
+    [
+        "exit 1",
+        "echo not-json",
+        """echo '{"receipt":""}'""",
+        """echo '{"eyes_stay":false}'""",
+        """echo '{"eyes_stay":true}'; exit 1""",
+    ],
 )
 async def test_not_delivered_starts_the_turn_past_the_reply_limit(
     fe, command, monkeypatch, body
@@ -291,6 +299,15 @@ async def test_eyes_go_on_at_once_and_come_off_with_the_receipt(fe, command):
     await _ingest(fe)
     assert _eyes(fe) == (1, 1)
     assert _posts(fe) == ["got it"]
+
+
+async def test_delivered_with_the_eyes_to_stay_posts_nothing(fe, command):
+    command("""echo '{"eyes_stay": true}'""")
+    await _ingest(fe, _event())
+    await _ingest(fe, _event())  # a catch-up copy, later
+    assert _eyes(fe) == (1, 0)
+    assert _posts(fe) == []
+    fe._on_message.assert_not_called()
 
 
 @pytest.mark.parametrize("body", ["exit 1", "sleep 30", "exit 3"])
