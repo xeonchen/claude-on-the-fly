@@ -5506,7 +5506,7 @@ class SlackFrontend(Frontend):
                 thread_ts,
                 sender_id,
             )
-            self._processed_ts.add(ts)
+            self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             return
         if await self._event_hooked(

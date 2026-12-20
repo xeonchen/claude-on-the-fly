@@ -10054,7 +10054,7 @@ class TestSilentSendersAreHeardNotAnswered:
         assert not fe._pending_msg
         # `$continue <text>` goes whole: no reset, and the text does not run.
         assert fe._reply_counts[session_id] == 3
-        assert "9.0" in fe._processed_ts
+        assert "D1:9.0" in fe._processed_ts
 
     @pytest.mark.parametrize(
         "text",
@@ -10163,7 +10163,7 @@ class TestSilentSendersAreHeardNotAnswered:
 
         orch.abort.assert_not_awaited()
         assert self._posts(fe) == 0
-        assert "9.0" in fe._processed_ts
+        assert "C1:9.0" in fe._processed_ts
 
     @pytest.mark.parametrize("channel,channel_type", [("C1", "channel"), ("D1", "im")])
     @pytest.mark.parametrize("text", ["<@U_SELF> $stop", "<@U_SELF> $model opus"])
@@ -10210,7 +10210,7 @@ class TestSilentSendersAreHeardNotAnswered:
         orch.on_model.assert_not_called()
         assert self._posts(fe) == 0
         fe._on_message.assert_not_awaited()
-        assert "100.0" in fe._processed_ts
+        assert f"{channel}:100.0" in fe._processed_ts
 
     async def test_a_padded_command_is_dropped(self):
         """The parser strips the text it is given, as the branches always did."""
@@ -10223,7 +10223,7 @@ class TestSilentSendersAreHeardNotAnswered:
         orch.abort.assert_not_awaited()
         fe._on_message.assert_not_awaited()  # a command, not a plain message
         assert self._posts(fe) == 0
-        assert "9.0" in fe._processed_ts
+        assert "D1:9.0" in fe._processed_ts
 
     async def test_a_command_re_read_by_catch_up_is_dropped(self):
         """Catch-up re-ingests with `replayed=True` and no original: it is the

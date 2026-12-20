@@ -1625,6 +1625,7 @@ class Orchestrator:
             route = dict(route, unmarked=True)
             route.pop("message_ts", None)
             route.pop("suppress_reply", None)
+            route.pop("reply_suppressed", None)
         entry = PendingTurn(
             chat_id=chat_id,
             text=turn.text,
