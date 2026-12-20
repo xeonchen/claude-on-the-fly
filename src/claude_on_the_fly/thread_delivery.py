@@ -5,6 +5,10 @@ there starts a turn whose only work is to pass the reply on. With
 `slack.thread_delivery_command` set, the frontend gives the command three ids
 (channel, thread ts, message ts) and starts no turn when it reports delivery.
 
+It reports delivery with a receipt line, which is posted, or with `eyes_stay`: then
+nothing is posted, the message keeps its :eyes:, and whoever runs the command takes
+them off. `eyes_can_stay` in its input says this version takes that second answer.
+
 The command gets no text: it reads the message at its source. Which threads are held
 is read from `slack.thread_delivery_claims`, a directory with one file per thread,
 named `*-<thread ts, dot as dash>.md`. Both settings are read for each message, so
@@ -59,7 +63,7 @@ def command_for(thread_ts: str) -> str | None:
 async def run(
     command: str, *, channel: str, thread_ts: str, ts: str
 ) -> tuple[str, str]:
-    """(outcome, receipt line). The receipt is empty unless it was delivered."""
+    """(outcome, receipt line). Delivered with no receipt means the eyes stay."""
     try:
         proc = await asyncio.create_subprocess_shell(
             command,
@@ -71,7 +75,9 @@ async def run(
     except OSError as exc:
         logger.error("thread delivery: could not start the command: %s", exc)
         return FAILED, ""
-    payload = json.dumps({"channel": channel, "thread_ts": thread_ts, "ts": ts})
+    payload = json.dumps(
+        {"channel": channel, "thread_ts": thread_ts, "ts": ts, "eyes_can_stay": True}
+    )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(payload.encode()), TIMEOUT_S)
     except TimeoutError:
@@ -81,8 +87,11 @@ async def run(
     if proc.returncode == NOT_HELD_EXIT:
         return NOT_HELD, ""
     if proc.returncode == 0:
-        with contextlib.suppress(ValueError, KeyError, TypeError):
-            receipt = json.loads(out)["receipt"]
+        with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
+            answer = json.loads(out)
+            if answer.get("eyes_stay") is True:
+                return DELIVERED, ""
+            receipt = answer["receipt"]
             if isinstance(receipt, str) and receipt.strip():
                 return DELIVERED, receipt.strip()
     logger.warning("thread delivery: the command failed (exit %s)", proc.returncode)
