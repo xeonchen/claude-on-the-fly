@@ -28,6 +28,7 @@ class IncomingMessageHandler(Protocol):
         text: str,
         *,
         source_event: SourceEvent | None = None,
+        unmarked: bool = False,
         message: str = "",
     ) -> Awaitable[None]: ...
 
@@ -159,6 +160,10 @@ class Frontend(ABC):
 
     async def retire_failed_turn(self, chat_id: int, route: dict) -> None:
         """Remove only this failed source from frontend queue bookkeeping."""
+
+    async def notify_unmarked_start(self, chat_id: int) -> None:
+        """Start work without consuming a pending user message."""
+        await self.notify_start(chat_id, message="")
 
     async def notify_start(self, chat_id: int, *, message: str | None = None) -> None:
         """Signal that processing has started for a turn.

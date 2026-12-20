@@ -29,7 +29,7 @@ from telegram.ext import (
 )
 from telegram.helpers import escape_markdown
 
-from claude_on_the_fly import logs, settings, suggestion_deny
+from claude_on_the_fly import logs, sandbox, settings, suggestion_deny
 from claude_on_the_fly.agent import (
     DATA_DIR,
     Response,

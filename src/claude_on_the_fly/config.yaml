@@ -693,6 +693,43 @@ slack:
   # senders; if allowed_senders contains "*", approvers must be listed here
   # or nobody can approve.
   # approvers: [U012ABCDEF]
+  # Who may start jobs, run the slash command or shortcut, and answer approval buttons
+  # (when set, `approvers` is not consulted).
+  # Unset, that is every allowed sender. Set, it is only these ids: "*" means nothing
+  # here, and being on allowed_senders or being the token's own id does not count.
+  # Only a missing key means unset: present but unusable, nobody passes, with an ERROR.
+  # owner_senders: [U012ABCDEF]
+  # Hand every human message addressed to the bot (a DM or group DM with it, or a
+  # mention of it in any other room; a reply in a thread the bot opened only with a
+  # mention) to this command as one JSON object on stdin. It runs before
+  # blocked_senders and allowed_senders, so it also sees the senders they drop. It is
+  # started and not waited for. Unset or empty, nothing is handed over.
+  # direct_forward_command: /path/to/forward-script
+  # Senders it never hands over, for example yourself. The bot and Slackbot always are.
+  # direct_forward_skip_senders: [U012ABCDEF]
+  # Hand an owner's reply in a DM thread that another program holds to this command,
+  # instead of starting a turn. A thread is held when the claims directory has a file
+  # named `*-<thread ts, dot as dash>.md`. The command gets {channel, thread_ts, ts} as
+  # JSON on stdin, never the text. Exit 0: delivered, and stdout is {"receipt": "..."},
+  # which is posted in the thread. Exit 3: not for it, and the turn starts as usual. Any
+  # other exit, or none within 40 seconds: the turn starts, reply limit aside. Removing
+  # the command switches this off from the next message, with no restart.
+  # thread_delivery_command: /path/to/deliver-script
+  # thread_delivery_claims: /path/to/held-threads
+  # What a reply may not say where someone besides an owner can read it (a channel, a
+  # group DM, a colleague's DM with the bot). A reply naming one of these, matching one
+  # of the patterns, or linking into an owner's DM is not posted there: the room gets
+  # one fixed line and the owners' DM gets the reply with the room and the rule that
+  # matched. Such rooms' sessions are also told the same in their system prompt.
+  # Names match case-sensitively as whole words. A colleague who shares a name with
+  # one of them goes in shared_room_people, which takes that name off the list.
+  # Unset, nothing is held and no line is added. Needs owner_senders to know whose
+  # rooms are private; without it every room with a human in it counts as shared.
+  # shared_room_hold_names: [Atlas, Desk]
+  # A pattern gets no word edges for free: write them as lookarounds, since `\b`
+  # sees no edge between CJK text and an id glued to it.
+  # shared_room_hold_patterns: ['(?<![A-Za-z0-9_])20\d\d-\d\d-\d\d-[0-9a-f]{4}(?![A-Za-z0-9_])']
+  # shared_room_people: []
 
   # Optional per-bot gate, evaluated before a session or agent process is created.
   # Bot ids here must still appear in allowed_senders. Invalid policies log an

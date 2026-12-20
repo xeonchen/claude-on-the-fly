@@ -147,8 +147,7 @@ class FailedSlackEvents:
         stale = [
             key
             for key, (event, _) in self._entries.items()
-            if (_event_time(key[1]) or 0) < cutoff
-            and not event.get(GATED_REPLAY_MARK)
+            if (_event_time(key[1]) or 0) < cutoff and not event.get(GATED_REPLAY_MARK)
         ]
         for key in stale:
             del self._entries[key]
