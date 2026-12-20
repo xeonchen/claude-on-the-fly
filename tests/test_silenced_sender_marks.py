@@ -252,6 +252,34 @@ async def test_a_turn_that_answers_no_message_does_not_take_a_silenced_mark():
     assert any("first answer" in post for post in posts)
 
 
+async def test_an_unmarked_turn_journals_no_mark_of_a_waiting_silenced_message():
+    """An owner's slash command or picker run, while a silenced message waits:
+    its journal row must not carry that message's mark under either name, or a
+    restart treats the owner's own turn as withheld."""
+    fe, orch = _wired()
+    gate = asyncio.Event()
+
+    async def run(*args, **kwargs):
+        await gate.wait()
+        return Response(body="answer")
+
+    with patch.object(agent, "run", side_effect=run):
+        await fe._ingest_event(_event(SPEAKER, "1790000000.000200", "go"))
+        await fe._ingest_event(_event(SILENT, "1790000000.000300", "fyi"))
+        await orch.on_message(SESSION, "/some-skill", unmarked=True)
+        rows = {entry.text: entry.route for entry in orch._journal.pending()}
+        gate.set()
+        await _settle(orch)
+
+    (row,) = [route for text, route in rows.items() if "/some-skill" in text]
+    assert row["unmarked"] is True
+    assert "suppress_reply" not in row
+    assert "reply_suppressed" not in row
+    # The silenced message keeps its own mark.
+    (silenced,) = [route for text, route in rows.items() if "fyi" in text]
+    assert silenced["suppress_reply"] is True
+
+
 async def test_notify_start_takes_the_named_message_mark_not_the_head():
     fe = _frontend()
     fe._on_message = AsyncMock()
@@ -597,6 +625,21 @@ async def test_stop_from_a_silenced_sender_aborts_nothing_and_says_nothing(user)
     else:
         orch.abort.assert_awaited_once_with(SESSION)
         assert _posts(fe) == ["Stopped the current turn."]
+
+
+async def test_a_dropped_command_claims_its_own_channel_only():
+    """Two channels can carry the same timestamp: dropping a silenced sender's
+    command in one must not swallow a message with that timestamp in another."""
+    fe, orch = _commanded(SILENT)
+    ts = "1790000000.000200"
+
+    await fe._ingest_event(_event(SILENT, ts, "$stop"))
+    await fe._ingest_event(_event(SILENT, ts, "$stop"))
+    other = _event(SPEAKER, ts, "$stop")
+    other["channel"] = "D0OTHERROOM"
+    await fe._ingest_event(other)
+
+    orch.abort.assert_awaited_once()
 
 
 @pytest.mark.parametrize("user", [SILENT, SPEAKER])
