@@ -68,7 +68,15 @@ def source_event_note(event: SourceEvent | None, *, replayed: bool) -> str:
     encoded = json.dumps(payload, ensure_ascii=True)
     # A message containing a closing tag must not escape its JSON string into
     # prompt grammar. Decode JSON to recover the exact original Slack text.
-    for char, escaped in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026")):
+    # Nor may an `@` in it reach the CLI bare: `@<path>` attaches that file to
+    # the turn (`output_sanitize.neutralize_file_mentions`). Escaped, it still
+    # decodes to the exact text.
+    for char, escaped in (
+        ("<", "\\u003c"),
+        (">", "\\u003e"),
+        ("&", "\\u0026"),
+        ("@", "\\u0040"),
+    ):
         encoded = encoded.replace(char, escaped)
     return (
         "<cotf-source-event>\n"

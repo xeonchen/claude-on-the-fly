@@ -68,7 +68,11 @@ from claude_on_the_fly.interim import InterimProgress, interim_progress_enabled
 from claude_on_the_fly.jobs.alerts import ALERT_COOLDOWN_S, live_alert_sink
 from claude_on_the_fly.jobs.core import Result
 from claude_on_the_fly.jobs.orphans import ProcessLedger
-from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
+from claude_on_the_fly.output_sanitize import (
+    mask_secrets,
+    neutralize_file_mentions,
+    strip_controls,
+)
 from claude_on_the_fly.protocol import Frontend
 from claude_on_the_fly.source_event import SourceEvent, source_event_note
 from claude_on_the_fly.turns import PendingTurn, TurnJournal, new_turn_id
@@ -2224,6 +2228,14 @@ class Orchestrator:
                 identity = getattr(self._frontend, "sender_identity", None)
                 suggestions = _suggestions_enabled()
                 prompt = text
+                if self._platform == "slack":
+                    # Once, on the finished turn text: the message, forwarded
+                    # (quoted) messages and the replayed thread are all in it,
+                    # each written by someone else. An `@<path>` there would
+                    # have the CLI read that file into the turn before any
+                    # tool or hook runs. The source-event block below escapes
+                    # its own `@`; the operator's notes after it are left be.
+                    prompt = neutralize_file_mentions(prompt)
                 if outbox is not None:
                     prompt = f"{prompt}\n\n{agent.outbox_note(outbox)}"
                 if suggestions:
