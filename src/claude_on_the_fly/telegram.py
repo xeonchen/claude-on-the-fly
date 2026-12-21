@@ -42,6 +42,7 @@ from claude_on_the_fly.agent import (
     read_attachment,
     release_inbox_placeholder,
     sender_marker,
+    sent_attachment_name,
     workspace_path,
 )
 from claude_on_the_fly.approvals import ApprovalRequest
@@ -1559,7 +1560,10 @@ class TelegramFrontend(Frontend):
         except InboxQuotaExceeded as exc:
             logger.warning("chat %s: file %s not saved: %s", chat_id, file_name, exc)
             return inbox_full_line(file_name)
-        return f"[File saved: {saved.relative_to(saved.parent.parent)}]"
+        return (
+            f"[File saved: {saved.relative_to(saved.parent.parent)}"
+            f" (sent as {sent_attachment_name(file_name)})]"
+        )
 
     async def _save_file(self, chat_id: int, file_id: str, file_name: str) -> Path:
         if not self._app:

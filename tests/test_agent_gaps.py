@@ -260,7 +260,7 @@ def test_write_attachment_into_a_fresh_inbox_checks_the_file_cap(
     assert first.read_bytes() == b"one"
 
     monkeypatch.setattr(agent, "MAX_INBOX_FILES", 1)
-    second = workspace / agent.INBOX_DIRNAME / "second.txt"
+    second = workspace / agent.INBOX_DIRNAME / "attachment-second.txt"
     with pytest.raises(agent.InboxQuotaExceeded, match="file cap reached"):
         agent.write_attachment(second, b"two", workspace)
     assert not second.exists()
@@ -329,7 +329,7 @@ def test_install_download_stops_a_source_that_outgrows_the_inbox_headroom(
         agent.install_download(source, destination, workspace)
 
     # Only the empty placeholder inbox_path reserved is left; no temp file.
-    assert [p.name for p in destination.parent.iterdir()] == ["file.bin"]
+    assert [p.name for p in destination.parent.iterdir()] == ["attachment-file.bin"]
     assert destination.read_bytes() == b""
     assert source.exists()
 

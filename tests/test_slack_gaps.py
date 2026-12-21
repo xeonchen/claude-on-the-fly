@@ -654,7 +654,7 @@ async def test_a_cancelled_download_releases_its_inbox_placeholder(frontend, tmp
         pytest.raises(asyncio.CancelledError),
     ):
         await frontend._save_files(42, files)
-    assert not (tmp_path / "inbox" / "doc.pdf").exists()
+    assert not (tmp_path / "inbox" / "attachment-doc.pdf").exists()
 
 
 async def test_a_full_inbox_skips_the_file_not_the_message(frontend, tmp_path, caplog):
@@ -690,7 +690,7 @@ async def test_a_failed_download_marks_nothing_and_reports_no_file(frontend, tmp
     files = [{"id": "F1", "name": "doc.pdf", "url_private_download": "https://x"}]
     with patch.object(frontend, "_workspace_path", return_value=tmp_path):
         assert await frontend._save_files(42, files) == []
-    assert not (tmp_path / "inbox" / "doc.pdf").exists()
+    assert not (tmp_path / "inbox" / "attachment-doc.pdf").exists()
 
 
 async def test_a_taint_registry_failure_does_not_lose_the_download(

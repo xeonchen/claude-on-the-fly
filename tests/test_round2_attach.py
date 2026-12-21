@@ -28,17 +28,17 @@ from claude_on_the_fly import agent, workspace_retention
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("../../etc/passwd", "passwd"),
-        (r"C:\x\passwd", "passwd"),
-        ("a\nb]c.txt", "a_b_c.txt"),
-        ("[File saved: x]", "_File saved_ x_"),
-        ("report\u202egnp.txt", "report_gnp.txt"),
-        ("a\x00b.txt", "a_b.txt"),
+        ("../../etc/passwd", "attachment-passwd"),
+        (r"C:\x\passwd", "attachment-passwd"),
+        ("a\nb]c.txt", "attachment-a_b_c.txt"),
+        ("[File saved: x]", "attachment-_File saved_ x_"),
+        ("report\u202egnp.txt", "attachment-report_gnp.txt"),
+        ("a\x00b.txt", "attachment-a_b.txt"),
         ("", "attachment"),
         ("...", "attachment"),
         (None, "attachment"),
         ("CLAUDE.md.", "attachment-CLAUDE.md"),
-        ("  spaced name.txt  ", "spaced name.txt"),
+        ("  spaced name.txt  ", "attachment-spaced name.txt"),
     ],
 )
 def test_normalize_attachment_name_whitelist(raw, expected):
@@ -135,8 +135,8 @@ def test_inbox_usage_refuses_planted_symlink(tmp_path):
 def test_reservation_makes_same_name_uploads_distinct(tmp_path):
     one = agent.inbox_path(tmp_path, "report.pdf")
     two = agent.inbox_path(tmp_path, "report.pdf")
-    assert one.name == "report.pdf"
-    assert two.name == "report-2.pdf"
+    assert one.name == "attachment-report.pdf"
+    assert two.name == "attachment-report-2.pdf"
     assert one.stat().st_size == 0
     assert stat.S_IMODE(one.stat().st_mode) == 0o600
     agent.write_attachment(one, b"first", workspace=tmp_path)
