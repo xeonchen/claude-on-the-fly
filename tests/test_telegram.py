@@ -1104,7 +1104,10 @@ class TestOnUpdate:
 
         frontend._on_message.assert_awaited_once()
         call_text = frontend._on_message.call_args[0][1]
-        assert "[File saved: inbox/report.pdf]" in call_text
+        assert (
+            "[File saved: inbox/attachment-report.pdf (sent as report.pdf)]"
+            in call_text
+        )
         assert "check this" in call_text
 
     async def test_media_group_enqueues(self, frontend: TelegramFrontend) -> None:
@@ -1267,8 +1270,8 @@ class TestFlushMediaGroup:
 
         frontend._on_message.assert_awaited_once()
         call_text = frontend._on_message.call_args[0][1]
-        assert "[File saved: inbox/a.jpg]" in call_text
-        assert "[File saved: inbox/b.png]" in call_text
+        assert "[File saved: inbox/a.jpg (sent as a.jpg)]" in call_text
+        assert "[File saved: inbox/b.png (sent as b.png)]" in call_text
         assert "look at these" in call_text
         assert '[from-id: 1] [display: "hoss"]' in call_text
 
@@ -1300,7 +1303,7 @@ class TestFlushMediaGroup:
 
         call_text = frontend._on_message.call_args[0][1]
         assert "Please review the uploaded files." in call_text
-        assert "[File saved: inbox/a.jpg]" in call_text
+        assert "[File saved: inbox/a.jpg (sent as a.jpg)]" in call_text
 
     async def test_noop_when_group_missing(self, frontend: TelegramFrontend) -> None:
         frontend._on_message = AsyncMock()

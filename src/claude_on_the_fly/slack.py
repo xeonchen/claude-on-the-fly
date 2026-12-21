@@ -57,6 +57,7 @@ from claude_on_the_fly.agent import (
     read_attachment,
     release_inbox_placeholder,
     sender_marker,
+    sent_attachment_name,
     workspace_path,
     write_attachment,
 )
@@ -7909,7 +7910,12 @@ class SlackFrontend(Frontend):
             dest = inbox_path(workspace, name)
             try:
                 await self._download_file(url, dest, token)
-                lines.append(f"[File saved: {dest.relative_to(workspace)}]")
+                # Stored under a safe name (`normalize_attachment_name`), so
+                # the turn is told the name it was sent under as well.
+                lines.append(
+                    f"[File saved: {dest.relative_to(workspace)}"
+                    f" (sent as {sent_attachment_name(name)})]"
+                )
                 logger.info("saved file %s for session %s", dest.name, session_id)
             except Exception as exc:
                 # inbox_path reserved dest with an empty placeholder; a

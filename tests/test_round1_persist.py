@@ -51,7 +51,7 @@ def test_write_attachment_refuses_symlinked_parent(tmp_path):
     outside.mkdir()
     (workspace / "inbox").symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        agent.write_attachment(workspace / "inbox" / "x.txt", b"data")
+        agent.write_attachment(workspace / "inbox" / "attachment-x.txt", b"data")
     assert list(outside.iterdir()) == []
 
 
@@ -64,7 +64,7 @@ def test_install_download_refuses_symlinked_parent(tmp_path):
     source = tmp_path / "download.bin"
     source.write_bytes(b"data")
     with pytest.raises(OSError):
-        agent.install_download(source, workspace / "inbox" / "x.bin")
+        agent.install_download(source, workspace / "inbox" / "attachment-x.bin")
     assert source.exists()
     assert list(outside.iterdir()) == []
 

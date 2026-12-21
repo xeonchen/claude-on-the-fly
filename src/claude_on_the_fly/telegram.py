@@ -40,6 +40,7 @@ from claude_on_the_fly.agent import (
     read_attachment,
     release_inbox_placeholder,
     sender_marker,
+    sent_attachment_name,
     workspace_path,
 )
 from claude_on_the_fly.approvals import ApprovalRequest
@@ -1422,7 +1423,8 @@ class TelegramFrontend(Frontend):
         if file_id and file_name:
             saved = await self._save_file(chat_id, file_id, file_name)
             text = (
-                f"[File saved: {saved.relative_to(saved.parent.parent)}]\n"
+                f"[File saved: {saved.relative_to(saved.parent.parent)}"
+                f" (sent as {sent_attachment_name(file_name)})]\n"
                 f"{caption or 'Please review the uploaded file.'}"
             )
         else:
@@ -1612,7 +1614,8 @@ class TelegramFrontend(Frontend):
             for file_id, file_name in group["files"]:
                 saved = await self._save_file(chat_id, file_id, file_name)
                 file_lines.append(
-                    f"[File saved: {saved.relative_to(saved.parent.parent)}]"
+                    f"[File saved: {saved.relative_to(saved.parent.parent)}"
+                    f" (sent as {sent_attachment_name(file_name)})]"
                 )
             text = "\n".join(file_lines)
             text += (

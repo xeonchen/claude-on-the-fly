@@ -470,19 +470,28 @@ class TestSessionOutbox:
 
 class TestInboxPath:
     def test_creates_the_inbox_and_keeps_the_name(self, tmp_path: Path):
-        assert inbox_path(tmp_path, "report.pdf") == tmp_path / "inbox" / "report.pdf"
+        assert (
+            inbox_path(tmp_path, "report.pdf")
+            == tmp_path / "inbox" / "attachment-report.pdf"
+        )
         assert (tmp_path / "inbox").is_dir()
 
     def test_a_taken_name_gets_a_numeric_suffix(self, tmp_path: Path):
         """Every thread of the conversation shares the inbox; two uploads of
         `report.pdf` must both survive."""
         (tmp_path / "inbox").mkdir()
-        (tmp_path / "inbox" / "report.pdf").write_text("first")
-        (tmp_path / "inbox" / "report-2.pdf").write_text("second")
-        assert inbox_path(tmp_path, "report.pdf") == tmp_path / "inbox" / "report-3.pdf"
+        (tmp_path / "inbox" / "attachment-report.pdf").write_text("first")
+        (tmp_path / "inbox" / "attachment-report-2.pdf").write_text("second")
+        assert (
+            inbox_path(tmp_path, "report.pdf")
+            == tmp_path / "inbox" / "attachment-report-3.pdf"
+        )
 
     def test_only_the_basename_is_used(self, tmp_path: Path):
-        assert inbox_path(tmp_path, "../../etc/passwd") == tmp_path / "inbox" / "passwd"
+        assert (
+            inbox_path(tmp_path, "../../etc/passwd")
+            == tmp_path / "inbox" / "attachment-passwd"
+        )
 
     def test_a_dangling_symlink_counts_as_taken(self, tmp_path: Path):
         (tmp_path / "x.txt").symlink_to(tmp_path / "nowhere")

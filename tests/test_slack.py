@@ -2510,8 +2510,8 @@ class TestSaveFiles:
             result = await frontend._save_files(42, files)
 
         assert result == [
-            "[File saved: inbox/doc.pdf]",
-            "[File saved: inbox/img.png]",
+            "[File saved: inbox/attachment-doc.pdf (sent as doc.pdf)]",
+            "[File saved: inbox/attachment-img.png (sent as img.png)]",
         ]
         assert mock_dl.await_count == 2
 
@@ -2522,8 +2522,10 @@ class TestSaveFiles:
             patch.object(frontend, "_download_file", new_callable=AsyncMock) as dl,
         ):
             result = await frontend._save_files(42, files)
-        assert result == ["[File saved: inbox/report.pdf]"]
-        assert dl.await_args[0][1] == tmp_path / "inbox" / "report.pdf"
+        assert result == [
+            "[File saved: inbox/attachment-report.pdf (sent as report.pdf)]"
+        ]
+        assert dl.await_args[0][1] == tmp_path / "inbox" / "attachment-report.pdf"
 
     async def test_a_second_upload_of_the_same_name_keeps_both(
         self, frontend, tmp_path
@@ -2531,15 +2533,33 @@ class TestSaveFiles:
         """Every thread of a conversation shares the inbox, so two of them
         uploading `report.pdf` must not overwrite each other."""
         (tmp_path / "inbox").mkdir()
-        (tmp_path / "inbox" / "report.pdf").write_text("the other thread's")
+        (tmp_path / "inbox" / "attachment-report.pdf").write_text("the other thread's")
         files = [{"id": "F1", "name": "report.pdf", "url_private_download": "u"}]
         with (
             patch.object(frontend, "_workspace_path", return_value=tmp_path),
             patch.object(frontend, "_download_file", new_callable=AsyncMock) as dl,
         ):
             result = await frontend._save_files(42, files)
-        assert result == ["[File saved: inbox/report-2.pdf]"]
-        assert dl.await_args[0][1] == tmp_path / "inbox" / "report-2.pdf"
+        assert result == [
+            "[File saved: inbox/attachment-report-2.pdf (sent as report.pdf)]"
+        ]
+        assert dl.await_args[0][1] == tmp_path / "inbox" / "attachment-report-2.pdf"
+
+    async def test_turn_is_told_the_sent_name_of_a_prefixed_upload(
+        self, frontend, tmp_path
+    ):
+        """An instruction-file name is stored prefixed, never verbatim, and the
+        turn still learns what the sender called it."""
+        files = [{"id": "F1", "name": "GEMINI.md", "url_private_download": "u"}]
+        with (
+            patch.object(frontend, "_workspace_path", return_value=tmp_path),
+            patch.object(frontend, "_download_file", new_callable=AsyncMock) as dl,
+        ):
+            result = await frontend._save_files(42, files)
+        assert result == [
+            "[File saved: inbox/attachment-GEMINI.md (sent as GEMINI.md)]"
+        ]
+        assert dl.await_args[0][1] == tmp_path / "inbox" / "attachment-GEMINI.md"
 
     async def test_skips_file_without_url(self, frontend, tmp_path):
         files = [{"id": "F1", "name": "no_url.txt"}]
@@ -2570,7 +2590,7 @@ class TestSaveFiles:
             ),
         ):
             result = await frontend._save_files(42, files)
-        assert result == ["[File saved: inbox/good.txt]"]
+        assert result == ["[File saved: inbox/attachment-good.txt (sent as good.txt)]"]
 
     async def test_fallback_name_when_name_missing(self, frontend, tmp_path):
         files = [{"id": "F99", "url_private_download": "https://example.com/f99"}]
@@ -2579,7 +2599,7 @@ class TestSaveFiles:
             patch.object(frontend, "_download_file", new_callable=AsyncMock),
         ):
             result = await frontend._save_files(42, files)
-        assert result == ["[File saved: inbox/file_F99]"]
+        assert result == ["[File saved: inbox/attachment-file_F99 (sent as file_F99)]"]
 
 
 class TestDownloadFile:

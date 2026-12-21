@@ -329,14 +329,33 @@ def normalize_attachment_name(name: object) -> str:
     reorder the name. Only the basename is used (`../../etc/passwd` and
     `C:\\\\x\\\\passwd` both arrive as `passwd`).
 
-    A reserved name (`CLAUDE.md`, `.env`, `settings.json`, ...) or any
-    other dotfile gets `ATTACHMENT_NAME_PREFIX` instead of landing under a
-    name a tool would load as instructions or config. The result is
+    Every name gets `ATTACHMENT_NAME_PREFIX` (`CLAUDE.md` lands as
+    `attachment-CLAUDE.md`), so no upload lands under a name a tool would
+    load as instructions or config; `is_reserved_attachment_name` is a
+    second check now, not the defence. The result is
     truncated to `MAX_ATTACHMENT_NAME_BYTES` UTF-8 bytes with its
     extension kept, and an empty/dots-only name becomes `attachment`.
     Idempotent: normalizing a normalized name returns it unchanged, which
     is what lets `write_attachment`/`install_download` refuse a
     non-normalized inbox destination instead of silently renaming it.
+    """
+    cleaned = sent_attachment_name(name)
+    # Every stored upload carries the prefix, not only the reserved names: the
+    # list cannot keep up with every agent CLI's instruction and settings files
+    # (`CLAUDE.local.md`, `GEMINI.md`, ...), and a nested one in the inbox is
+    # loaded as soon as the agent reads a file there. `attachment`, the name
+    # of a nameless upload, needs none.
+    if cleaned != "attachment" and not cleaned.startswith(ATTACHMENT_NAME_PREFIX):
+        cleaned = ATTACHMENT_NAME_PREFIX + cleaned
+    return _truncate_name_bytes(cleaned, MAX_ATTACHMENT_NAME_BYTES)
+
+
+def sent_attachment_name(name: object) -> str:
+    """The name an upload was sent under, cleaned for the prompt line.
+
+    The whitelist half of `normalize_attachment_name`, without its prefix:
+    what the turn is told the sender called the file. It forges no prompt
+    structure and carries no `@` (that is not on the whitelist).
     """
     raw = str(name) if name is not None else ""
     base = re.split(r"[/\\]+", raw)[-1]
@@ -354,8 +373,6 @@ def normalize_attachment_name(name: object) -> str:
     )
     if not cleaned or set(cleaned) <= {".", "_", "-", " "}:
         cleaned = "attachment"
-    if cleaned.startswith(".") or is_reserved_attachment_name(cleaned):
-        cleaned = ATTACHMENT_NAME_PREFIX + cleaned
     return _truncate_name_bytes(cleaned, MAX_ATTACHMENT_NAME_BYTES)
 
 
