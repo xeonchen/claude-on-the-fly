@@ -528,6 +528,48 @@ def sanitize(
     )
 
 
+# --- file mentions -----------------------------------------------------------
+
+# Claude Code reads `@<path>` in a prompt as "attach this file or directory" and
+# reads it in before the model runs, with no tool call, so no hook or audit line
+# sees it. Measured on 2.1.353: absolute, `~`, `./`, relative and bare names,
+# quoted `@"..."` and directories all attach, at the start of the text or after
+# any whitespace (tab, newline, NBSP, U+3000); after a letter, a digit, `._%+-`,
+# `<`, CJK or other punctuation none did. A zero-width space right after the `@`
+# stopped every form, and the text reads the same.
+FILE_MENTION_BREAK = "\u200b"
+# An `@` that starts a word: not part of an e-mail address (`bob@host`), and
+# followed by something that could name a path. The zero-width space itself
+# does not count as "something", so a neutralized text is left as it is.
+_FILE_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@(?=[^\s\u200b])")
+# Slack's own user/bot mention, `<@U0123>` or `<@U0123|name>`, never attaches
+# and is kept byte for byte so a model that copies it copies it whole.
+_SLACK_MENTION_RE = re.compile(r"<@[A-Z0-9]+(?:\|[^>]*)?>")
+
+
+def neutralize_file_mentions(text: str) -> str:
+    """`text` with every `@` that could attach a file broken by a zero-width space.
+
+    For text somebody else wrote that is about to become a CLI prompt. Run it
+    on the finished prompt text, after any `wrap_untrusted`/`sanitize`: those
+    strip zero-width characters and would undo it. Idempotent.
+    """
+    if "@" not in text:
+        return text
+
+    def _break(match: re.Match[str]) -> str:
+        start = match.start()
+        if (
+            start
+            and text[start - 1] == "<"
+            and _SLACK_MENTION_RE.match(text, start - 1)
+        ):
+            return "@"
+        return "@" + FILE_MENTION_BREAK
+
+    return _FILE_MENTION_RE.sub(_break, text)
+
+
 # --- fencing for the model --------------------------------------------------
 #
 # Markers that impersonate conversation structure. Inside untrusted
