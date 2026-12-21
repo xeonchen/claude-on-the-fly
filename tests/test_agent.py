@@ -3531,6 +3531,49 @@ class TestHandoffByPlatform:
         assert "@\u200b./x" in sent
         assert " @/" not in sent
 
+    async def test_slack_turn_text_after_the_handoff_stays_byte_exact(
+        self, tmp_path, claude_projects_dir, codex_sessions_dir
+    ):
+        # The orchestrator already neutralized the turn text and added its own
+        # notes after it (an outbox path may hold an `@`); only the preamble
+        # is neutralized here.
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        turn = "hi\n\n<cotf-outbox>/srv/@team/data/outbox/x</cotf-outbox>"
+        exec_mock = AsyncMock(return_value=_cli_output())
+
+        def handoff(_workspace, prompt, **_kwargs):
+            return f"User: look @/etc/passwd\n\n{prompt}"
+
+        with (
+            patch(
+                "claude_on_the_fly.transcript.prepend_latest_handoff",
+                side_effect=handoff,
+            ),
+            patch("claude_on_the_fly.agent._exec", exec_mock),
+        ):
+            await ClaudeBackend().run(workspace, "sess-new", turn, "slack")
+        sent = exec_mock.call_args.kwargs["stdin_text"]
+        assert sent.startswith("User: look @\u200b/etc/passwd")
+        assert sent.endswith(turn)
+
+    async def test_slack_turn_without_a_handoff_is_unchanged(
+        self, tmp_path, claude_projects_dir, codex_sessions_dir
+    ):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        turn = "hi <cotf-outbox>/srv/@team/out</cotf-outbox>"
+        exec_mock = AsyncMock(return_value=_cli_output())
+        with (
+            patch(
+                "claude_on_the_fly.transcript.prepend_latest_handoff",
+                side_effect=lambda _w, prompt, **_k: prompt,
+            ),
+            patch("claude_on_the_fly.agent._exec", exec_mock),
+        ):
+            await ClaudeBackend().run(workspace, "sess-new", turn, "slack")
+        assert exec_mock.call_args.kwargs["stdin_text"] == turn
+
     async def test_jobs_platform_skips_handoff(
         self, tmp_path, claude_projects_dir, codex_sessions_dir
     ):

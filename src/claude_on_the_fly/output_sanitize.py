@@ -35,6 +35,7 @@ import logging
 import re
 import secrets
 import traceback
+import unicodedata
 from dataclasses import dataclass
 
 # Default cap for one piece of foreign text entering the context. Large
@@ -560,6 +561,10 @@ def neutralize_file_mentions(text: str) -> str:
 
     def _break(match: re.Match[str]) -> str:
         start = match.start()
+        # A combining mark ends a word too (`हिन्दी@host`, `jose\u0301@host`),
+        # and `\w` does not match one.
+        if start and unicodedata.category(text[start - 1]).startswith("M"):
+            return "@"
         if (
             start
             and text[start - 1] == "<"

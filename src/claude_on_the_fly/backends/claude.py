@@ -545,14 +545,22 @@ class ClaudeBackend:
         else:
             logger.info("No existing session %s, creating new", session_uuid)
             if platform not in agent.NO_HANDOFF_PLATFORMS:
+                turn_prompt = prompt
                 prompt = transcript.prepend_latest_handoff(
                     workspace, prompt, session_uuid=session_uuid, platform=platform
                 )
-                if platform == "slack":
+                if (
+                    platform == "slack"
+                    and prompt != turn_prompt
+                    and prompt.endswith(turn_prompt)
+                ):
                     # The preamble is fenced with `wrap_untrusted`, which strips
                     # the zero-width space the orchestrator put after each `@`,
                     # and it carries earlier turns, the agent's own included.
-                    prompt = neutralize_file_mentions(prompt)
+                    # Only the preamble: the turn after it was neutralized by
+                    # the orchestrator, and its notes must stay byte-exact.
+                    preamble = prompt[: len(prompt) - len(turn_prompt)]
+                    prompt = neutralize_file_mentions(preamble) + turn_prompt
             sysprompt_args, sysprompt_file = session_prompt_args()
             argv = [*base, *sysprompt_args, "--session-id", session_uuid]
         # Where the turn's prompt travels. Native and ollama: stdin, because one
