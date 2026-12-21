@@ -30,6 +30,7 @@ from claude_on_the_fly.agent import (
     build_system_prompt,
     strip_suggestions_blocks,
 )
+from claude_on_the_fly.output_sanitize import neutralize_file_mentions
 from claude_on_the_fly.transcript import (
     _workspace_to_claude_hash,
     extract_claude_model,
@@ -547,6 +548,11 @@ class ClaudeBackend:
                 prompt = transcript.prepend_latest_handoff(
                     workspace, prompt, session_uuid=session_uuid, platform=platform
                 )
+                if platform == "slack":
+                    # The preamble is fenced with `wrap_untrusted`, which strips
+                    # the zero-width space the orchestrator put after each `@`,
+                    # and it carries earlier turns, the agent's own included.
+                    prompt = neutralize_file_mentions(prompt)
             sysprompt_args, sysprompt_file = session_prompt_args()
             argv = [*base, *sysprompt_args, "--session-id", session_uuid]
         # Where the turn's prompt travels. Native and ollama: stdin, because one

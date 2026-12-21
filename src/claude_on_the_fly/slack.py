@@ -66,7 +66,11 @@ from claude_on_the_fly.event_dedupe import ProcessedEvents
 from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
 from claude_on_the_fly.jobs.registry import make_queue
-from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
+from claude_on_the_fly.output_sanitize import (
+    mask_secrets,
+    neutralize_file_mentions,
+    strip_controls,
+)
 from claude_on_the_fly.protocol import (
     Frontend,
     IncomingMessageHandler,
@@ -5696,7 +5700,9 @@ class SlackFrontend(Frontend):
                         f"`{job_command}` is limited to the owner of this bridge.",
                     )
                 return
-            task = text.strip()[len(job_command) :].strip()
+            # The job's prompt reaches the CLI without passing the
+            # orchestrator, so its `@<path>` is neutralized here.
+            task = neutralize_file_mentions(text.strip()[len(job_command) :].strip())
             if not task:
                 # A bare trigger is somebody asking what is already running,
                 # which is the one moment the answer is worth more than the

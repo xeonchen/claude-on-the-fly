@@ -538,10 +538,11 @@ def sanitize(
 # `<`, CJK or other punctuation none did. A zero-width space right after the `@`
 # stopped every form, and the text reads the same.
 FILE_MENTION_BREAK = "\u200b"
-# An `@` that starts a word: not part of an e-mail address (`bob@host`), and
+# An `@` that starts a word: not part of an e-mail address (`bob@host`, also
+# `josé@host` and `田中@host`: `\w` is any Unicode letter or digit), and
 # followed by something that could name a path. The zero-width space itself
 # does not count as "something", so a neutralized text is left as it is.
-_FILE_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@(?=[^\s\u200b])")
+_FILE_MENTION_RE = re.compile(r"(?<![\w.%+\-])@(?=[^\s\u200b])")
 # Slack's own user/bot mention, `<@U0123>` or `<@U0123|name>`, never attaches
 # and is kept byte for byte so a model that copies it copies it whole.
 _SLACK_MENTION_RE = re.compile(r"<@[A-Z0-9]+(?:\|[^>]*)?>")

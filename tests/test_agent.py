@@ -3508,6 +3508,29 @@ class TestHandoffByPlatform:
             await ClaudeBackend().run(workspace, "sess-new", "hi", "telegram")
         handoff.assert_called_once()
 
+    @pytest.mark.parametrize("platform", ["slack"])
+    async def test_chat_handoff_cannot_attach_a_file(
+        self, tmp_path, claude_projects_dir, codex_sessions_dir, platform
+    ):
+        # The handoff preamble is fenced with `wrap_untrusted`, which strips the
+        # zero-width space the orchestrator put after each `@`; prior turns
+        # (the agent's own text included) must not attach a file either.
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        exec_mock = AsyncMock(return_value=_cli_output())
+        with (
+            patch(
+                "claude_on_the_fly.transcript.prepend_latest_handoff",
+                return_value="User: look @/etc/passwd\nAssistant: see @./x\n\nhi",
+            ),
+            patch("claude_on_the_fly.agent._exec", exec_mock),
+        ):
+            await ClaudeBackend().run(workspace, "sess-new", "hi", platform)
+        sent = exec_mock.call_args.kwargs["stdin_text"]
+        assert "@\u200b/etc/passwd" in sent
+        assert "@\u200b./x" in sent
+        assert " @/" not in sent
+
     async def test_jobs_platform_skips_handoff(
         self, tmp_path, claude_projects_dir, codex_sessions_dir
     ):
