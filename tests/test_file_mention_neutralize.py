@@ -67,7 +67,6 @@ def test_the_break_is_a_zero_width_space():
         "line\n@/tmp/x",
         "nbsp\u00a0@/tmp/x",
         "ideographic\u3000@/tmp/x",
-        "看@/tmp/x",
         "(@/tmp/x)",
         "> @/tmp/x",
         "key=@/tmp/x",
@@ -86,6 +85,9 @@ def test_every_at_that_could_attach_gets_the_break(raw):
     "raw",
     [
         "mail bob@example.com please",
+        "josé@example.com",
+        "田中@example.com",
+        "看@/tmp/x",
         "first.last+tag@example.co.uk",
         "user_name%x@host",
         "a-b@host",
@@ -102,6 +104,18 @@ def test_every_at_that_could_attach_gets_the_break(raw):
 )
 def test_mail_addresses_mentions_and_bare_at_are_untouched(raw):
     assert neutralize_file_mentions(raw) == raw
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("@@/x", f"@{ZWSP}@{ZWSP}/x"),
+        ("<@U1|@/x>", f"<@U1|@{ZWSP}/x>"),
+        ("<<@U1>", "<<@U1>"),
+    ],
+)
+def test_edge_cases(raw, expected):
+    assert neutralize_file_mentions(raw) == expected
 
 
 def test_neutralizing_twice_changes_nothing():
