@@ -1192,15 +1192,23 @@ class TestIngestEventTrustedBot:
         fe._app.client.users_info = mock  # type: ignore[invalid-assignment]
         return mock
 
-    async def test_a_person_posting_through_their_own_app_is_that_person(self):
+    async def test_a_person_posting_through_their_own_app_stays_a_bot(self):
+        # A post that carries a bot_id stays on the bot path even when it names
+        # a live person as `user`: an app holding a person's token must not
+        # speak with that person's authority (allowlist, owner checks). Only a
+        # listed app is let through, under the policy its operator set.
         fe = _make_frontend()
         lookup = self._users_info(fe, is_bot=False, deleted=False)
         await fe._ingest_event(self._personal_app_post())
-        fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
-        lookup.assert_awaited_once_with(user="U_PERSON")
-        # The second post reuses the answer instead of asking Slack again.
-        await fe._ingest_event(self._personal_app_post(ts="1781239500.000200"))
-        assert lookup.await_count == 1
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        lookup.assert_not_awaited()
+
+    async def test_a_person_on_the_allowlist_through_their_app_stays_a_bot(self):
+        fe = _make_frontend(allowed_user_ids={"U_PERSON"})
+        lookup = self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        lookup.assert_not_awaited()
 
     async def test_a_personal_app_post_still_meets_the_person_allowlist(self):
         fe = _make_frontend(allowed_user_ids={"U_SOMEONE_ELSE"})
@@ -1226,16 +1234,6 @@ class TestIngestEventTrustedBot:
         self._users_info(fe, **user)
         await fe._ingest_event(self._personal_app_post())
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
-
-    async def test_a_failed_person_lookup_drops_the_post_loudly(self, caplog):
-        fe = _make_frontend()
-        fe._app.client.users_info = AsyncMock(side_effect=RuntimeError("ratelimited"))  # type: ignore[invalid-assignment]
-        with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
-            await fe._ingest_event(self._personal_app_post())
-        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
-        assert "U_PERSON" in caplog.text and "ratelimited" in caplog.text
-        # A failure is not remembered: the next post asks again.
-        assert "U_PERSON" not in fe._human_user_cache
 
     async def test_a_bot_message_subtype_is_a_bot_whatever_user_it_names(self):
         fe = _make_frontend()
