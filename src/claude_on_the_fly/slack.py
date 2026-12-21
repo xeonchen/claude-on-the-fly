@@ -569,14 +569,6 @@ TRIGGER_DEDUPE_TTL_SECONDS = 300.0
 # post may raise a fresh one.
 BOT_CARD_CAP = 20
 BOT_CARD_TTL_SECONDS = 7 * 24 * 3600.0
-# _is_live_person cache lifetimes. A live-person answer is authorization
-# state (an account can be deactivated, or turn out to be a bot), so it
-# is not cached forever; a failed lookup is cached briefly, so a Slack
-# outage does not turn every app post into a fresh API call -- and the
-# failure still fails closed for the post that asked.
-LIVE_PERSON_TTL_SECONDS = 3600.0
-LIVE_PERSON_NEGATIVE_TTL_SECONDS = 300.0
-LIVE_PERSON_FAILURE_TTL_SECONDS = 60.0
 # Redirect hops a file download may take. Slack serves private files from
 # its own hosts and may hand off to a signed CDN URL; a chain longer than
 # this is not a file download any more.
@@ -2096,9 +2088,6 @@ class SlackFrontend(Frontend):
         # id or name) from a DM (keyed by whoever is talking).
         self._channel_names: dict[int, str] = {}
         self._user_name_cache: dict[str, str] = {}  # slack user_id -> display name
-        # slack user_id -> (live non-bot account, monotonic expiry)
-        # (see _is_live_person for the lifetimes)
-        self._human_user_cache: dict[str, tuple[bool, float]] = {}
         # One warning per cap episode for first-contact cards.
         self._bot_card_cap_warned = False
         self._account_senders: dict[int, str] = {}
@@ -5728,29 +5717,10 @@ class SlackFrontend(Frontend):
             and bot_id not in self._blocked_senders
             and user_id not in self._blocked_senders
         )
-        # A person's own app (slacker.sh, a client holding their user token)
-        # posts with their `user` beside the app's bot_id and no subtype. That
-        # is the person asking, so it takes the human path: allowlist,
-        # blocklist and mention gate all apply to them. Only a live, non-bot
-        # account qualifies: a bot-token app stamps its own bot user as
-        # `user`, and that post stays a bot, which is what the identity rule
-        # above is for. Our own user is excluded, because the agent's scripts
-        # post with its token through other apps. A listed app keeps the bot
-        # path its operator chose, with its policy.
-        if (
-            is_bot_post
-            and not is_trusted_bot
-            and subtype != "bot_message"
-            and user_id
-            and user_id != self._user_id
-            # A blocked bot does not come back as its user's personal
-            # app: the block names the B... id, and this path used to
-            # check only the human riding with it.
-            and bot_id not in self._blocked_senders
-            and user_id not in self._blocked_senders
-            and await self._is_live_person(user_id)
-        ):
-            is_bot_post = False
+        # A post that carries a bot_id stays a bot even when it names a live
+        # person as `user` (an app holding that person's token): an app must
+        # not act with the person's authority. A listed app keeps the bot path
+        # its operator chose, with its policy.
         if is_bot_post:
             if subtype and subtype not in _ALLOWED_SUBTYPES | {"bot_message"}:
                 self._skip(False, "bot subtype=%s bot_id=%s", subtype, bot_id)
@@ -5913,8 +5883,7 @@ class SlackFrontend(Frontend):
             else:
                 logger.info("trusted bot_message accepted: bot_id=%s", bot_id)
         else:
-            # Only humans reach here: a post with no bot identity, or a
-            # person's own app post (see above). The sender
+            # Only humans reach here: no bot_id, no bot_profile. The sender
             # must be a non-empty human id -- an absent sender or a B... id
             # is refused before the allowlist, so `*` can never admit them.
             if not sender_id or sender_id.startswith("B"):
@@ -8618,39 +8587,6 @@ class SlackFrontend(Frontend):
                 logger.warning("Failed to resolve Slack user %s: %s", user_id, exc)
                 return user_id
         return self._user_name_cache[user_id]
-
-    async def _is_live_person(self, user_id: str) -> bool:
-        """True when `user_id` is an active account that is not a bot.
-
-        Cached with a lifetime, never forever: this answer is
-        authorization state, and an account deactivated (or revealed
-        as a bot) after its first post must stop qualifying. A failed
-        lookup fails closed for the post that asked and is cached
-        briefly, so an outage does not turn every app post into a
-        fresh API call -- but only briefly, so recovery is prompt.
-        """
-        now = time.monotonic()
-        cached = self._human_user_cache.get(user_id)
-        if cached is not None and cached[1] > now:
-            return cached[0]
-        try:
-            info = await self._app.client.users_info(user=user_id)
-            user = info["user"]
-        except Exception as exc:
-            logger.warning(
-                "slack: cannot tell whether %s is a person, dropping its app post: %s",
-                user_id,
-                exc,
-            )
-            self._human_user_cache[user_id] = (
-                False,
-                now + LIVE_PERSON_FAILURE_TTL_SECONDS,
-            )
-            return False
-        live = not user.get("is_bot") and not user.get("deleted")
-        ttl = LIVE_PERSON_TTL_SECONDS if live else LIVE_PERSON_NEGATIVE_TTL_SECONDS
-        self._human_user_cache[user_id] = (live, now + ttl)
-        return live
 
     async def _identify_session(
         self,
