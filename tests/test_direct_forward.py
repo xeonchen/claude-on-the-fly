@@ -501,6 +501,106 @@ class TestNeverBlocks:
 
 
 # ---------------------------------------------------------------------------
+# A post an app made under a user account
+# ---------------------------------------------------------------------------
+
+
+def _app_post(**fields) -> dict:
+    base = {
+        "channel": "C1",
+        "channel_type": "channel",
+        "text": f"<@{OWN}> done",
+        "bot_id": "B_APP",
+        "bot_profile": {"id": "B_APP", "app_id": "A_APP"},
+        "user": ALLOWED,
+    }
+    base.update(fields)
+    return _event(**base)
+
+
+class TestAppPosts:
+    @pytest.mark.parametrize("sender", [ALLOWED, AGENT, COLLEAGUE, "U_BLOCKED"])
+    async def test_a_mention_is_forwarded_once_and_runs_no_turn(
+        self, fe, forwarded, sender
+    ):
+        # The same reach as a typed message: the sender lists do not matter
+        # to the forward, and none of them lets the post run a turn.
+        await _ingest(fe, _app_post(user=sender))
+        await _ingest(fe, _app_post(user=sender))
+        assert [(p["reason"], p["sender"]) for _, p in forwarded] == [
+            ("mention", sender)
+        ]
+        fe._on_message.assert_not_awaited()
+
+    @pytest.mark.parametrize("subtype", ["thread_broadcast", "file_share"])
+    async def test_a_reply_also_sent_to_the_room_or_with_a_file(
+        self, fe, forwarded, subtype
+    ):
+        await _ingest(fe, _app_post(subtype=subtype, thread_ts="50.1"))
+        assert len(forwarded) == 1
+        fe._on_message.assert_not_awaited()
+
+    async def test_a_group_dm_message(self, fe, forwarded):
+        await _ingest(fe, _app_post(channel="G1", channel_type="mpim", text="hi"))
+        assert [p["reason"] for _, p in forwarded] == ["mpim"]
+        fe._on_message.assert_not_awaited()
+
+    async def test_a_replayed_copy_takes_the_kind_the_bridge_remembers(
+        self, fe, forwarded
+    ):
+        fe._channel_types["G1"] = "mpim"
+        post = _app_post(channel="G1", text="hi")
+        del post["channel_type"]
+        await fe._ingest_event(post, replayed=True)
+        await _drain(fe)
+        assert [(p["reason"], p["replayed"]) for _, p in forwarded] == [("mpim", True)]
+
+    async def test_a_trusted_app_naming_a_user_is_forwarded_and_still_runs(
+        self, fe, forwarded
+    ):
+        fe._pinned_allowed_bot_ids = {"B_APP"}
+        await _ingest(fe, _app_post())
+        assert len(forwarded) == 1
+        fe._on_message.assert_awaited_once()
+
+    async def test_a_room_post_that_does_not_mention_the_bot(self, fe, forwarded):
+        await _ingest(fe, _app_post(text="unrelated"))
+        assert forwarded == []
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"user": OWN},  # ours, through any app
+            {"user": OWNER},  # on the skip list
+            {"user": SLACKBOT},
+            {"user": ""},
+            {"user": None},
+            {"user": "B_APP"},  # a bot id is not a user account
+            {"subtype": "bot_message"},
+            {"subtype": "message_changed"},
+            {"channel": ""},
+        ],
+    )
+    async def test_what_is_never_forwarded(self, fe, forwarded, fields):
+        await _ingest(fe, _app_post(**fields))
+        assert forwarded == []
+        fe._on_message.assert_not_awaited()
+
+    async def test_our_own_app_is_never_forwarded(self, fe, forwarded):
+        fe._own_bot_id = "B_APP"
+        await _ingest(fe, _app_post())
+        assert forwarded == []
+
+    async def test_with_the_command_unset_nothing_changes(self, fe, monkeypatch):
+        monkeypatch.delenv(direct_forward.COMMAND_SETTING, raising=False)
+        run = AsyncMock()
+        monkeypatch.setattr(direct_forward, "run", run)
+        await _ingest(fe, _app_post())
+        run.assert_not_awaited()
+        fe._on_message.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
 # The pure selection rule
 # ---------------------------------------------------------------------------
 

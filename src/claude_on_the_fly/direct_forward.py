@@ -18,9 +18,10 @@ message goes on to run a turn. Addressed directly means:
   answering the bot's own post is a conversation the bot already holds.
 
 Senders on `slack.direct_forward_skip_senders`, the bot itself and Slackbot are
-never handed over. Bot posts without a user (`bot_message`) are not either: an
-untrusted one is dropped before the hook, and a trusted one reaches it and is
-passed over there, since no person addressed the bot.
+never handed over. Bot posts without a user (`bot_message`) are not either, since
+no person addressed the bot. A post an app made under a user account names that
+user and is handed over like one they typed; the app gains nothing by it, because
+the forward runs no turn.
 
 A message's shared messages ("Share message", with their room and ts) ride
 along in `shared`, and when its text field is empty, its block and attachment

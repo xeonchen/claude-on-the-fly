@@ -5391,6 +5391,34 @@ class SlackFrontend(Frontend):
         self._own_dm[channel] = (result, now + self._own_dm_ttl)
         return result
 
+    def _forward_app_post(self, event: dict, *, replayed: bool) -> None:
+        """Start the direct forward for a post an app made under a user account.
+
+        Such a post carries a bot id beside its `user`, and is a bot post for
+        every gate that decides on a turn. Someone still wrote it to the bot, so
+        the operator's command sees it, from that account. A post that names no
+        user account (a plain `bot_message`) is nobody addressing the bot.
+        """
+        user, channel, ts = (event.get(key) for key in ("user", "channel", "ts"))
+        if (
+            event.get("subtype") == "bot_message"
+            or not isinstance(user, str)
+            or not user.startswith(("U", "W"))
+            or not isinstance(channel, str)
+            or not channel
+            or not isinstance(ts, str)
+        ):
+            return
+        self._start_direct_forward(
+            event,
+            sender_id=user,
+            channel=channel,
+            channel_type=event.get("channel_type")
+            or self._channel_types.get(channel, ""),
+            ts=ts,
+            replayed=replayed,
+        )
+
     def _start_direct_forward(
         self,
         event: dict,
@@ -5948,6 +5976,12 @@ class SlackFrontend(Frontend):
                 return
             if not is_trusted_bot:
                 if await self._refuse_unlisted_bot(event, subtype, bot_id, user_id):
+                    # The turn is what an app may not have. The operator's forward
+                    # runs none and only reports what was said, so it still sees it.
+                    self._forward_app_post(
+                        original_event if original_event is not None else event,
+                        replayed=replayed,
+                    )
                     return
                 is_trusted_bot = True
         elif subtype and subtype not in _ALLOWED_SUBTYPES:
@@ -6035,7 +6069,9 @@ class SlackFrontend(Frontend):
             return
 
         bot_allow_commands = False
-        if not is_bot_post:
+        if is_bot_post:
+            self._forward_app_post(source, replayed=replayed)
+        else:
             # Before the block and allow lists on purpose: the operator's
             # forward covers everyone who addresses the bot, including senders
             # those lists keep from running a turn. It never waits. `source`,
