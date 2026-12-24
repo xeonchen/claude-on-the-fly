@@ -469,3 +469,85 @@ async def test_an_unknown_value_asks_and_warns_once(monkeypatch, caplog):
     fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
     assert len(_cards(fe)) == 1
     assert caplog.text.count("slack.unlisted_bots") == 1
+
+
+# --- a post an app made under a person's account ----------------------------
+
+
+def _person_post(**extra) -> dict:
+    # An app holding a person's token: the person's `user` beside the bot id,
+    # and no subtype.
+    event = _post(user="U_PERSON", **extra)
+    del event["subtype"]
+    return event
+
+
+def _frontend_with_owner(owner: str = "U_PERSON") -> SlackFrontend:
+    fe = _frontend(allowed_user_ids={"U_PERSON", "U_COLLEAGUE", "U_OWNER"})
+    fe._pinned_owner_sender_ids = {owner}
+    fe._app.client.users_info = AsyncMock(  # type: ignore[invalid-assignment]
+        return_value={"user": {"is_bot": False, "deleted": False}}
+    )
+    return fe
+
+
+def _assert_the_app_spoke_as_itself(fe: SlackFrontend) -> None:
+    fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
+    _, text = fe._on_message.call_args.args  # type: ignore[union-attr]
+    assert "[from-id: B_FLOW]" in text
+    assert "U_PERSON" not in text
+    assert set(fe._session_sender_ids.values()) == {"B_FLOW"}
+    assert set(fe._account_senders.values()) == {"B_FLOW"}
+    # The id a DM's workspace is named after.
+    assert fe._resolve_session_metadata.await_args.args[2] == "B_FLOW"  # type: ignore[union-attr]
+    fe._app.client.users_info.assert_not_awaited()  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(("mode", "cards"), [("ask", 1), ("drop", 0)])
+async def test_an_owner_named_by_an_app_runs_no_turn(monkeypatch, mode, cards):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", mode)
+    fe = _frontend_with_owner()
+    await fe._ingest_event(_person_post())
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    fe._app.client.users_info.assert_not_awaited()  # type: ignore[union-attr]
+    assert len(_cards(fe)) == cards
+
+
+async def test_allow_mode_never_lends_an_app_the_person_it_names(monkeypatch):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend_with_owner()
+    await fe._ingest_event(_person_post())
+    _assert_the_app_spoke_as_itself(fe)
+
+
+async def test_a_card_allow_never_lends_an_app_the_person_it_names():
+    fe = _frontend_with_owner()
+    await fe._ingest_event(_person_post())
+    await fe._on_bot_card_action(_click(_nonce(fe), user={"id": "U_PERSON"}))
+    _assert_the_app_spoke_as_itself(fe)
+
+
+async def test_a_silenced_person_stays_silenced_through_an_admitted_app(monkeypatch):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend(silent_sender_ids={"U_PERSON"})
+    await fe._ingest_event(_person_post())
+    (suppressed,) = fe._pending_reply_suppressed.values()
+    assert list(suppressed) == [True]
+
+
+@pytest.mark.parametrize("approvers", [None, "U_COLLEAGUE"], ids=["unset", "set"])
+async def test_only_the_owner_can_press_a_bot_card(monkeypatch, approvers):
+    # With an owner list, neither the named allowed senders (the default when
+    # `slack.approvers` is unset) nor that list can answer the card.
+    if approvers is None:
+        monkeypatch.delenv("SLACK_APPROVERS")
+    else:
+        monkeypatch.setenv("SLACK_APPROVERS", approvers)
+    fe = _frontend_with_owner("U_OWNER")
+    await fe._ingest_event(_post())
+    nonce = _nonce(fe)
+    await fe._on_bot_card_action(_click(nonce, user={"id": "U_COLLEAGUE"}))
+    assert fe._bot_approvals.decision("B_FLOW") is None
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    await fe._on_bot_card_action(_click(nonce, user={"id": "U_OWNER"}))
+    assert fe._bot_approvals.decision("B_FLOW") == approvals.ALLOW

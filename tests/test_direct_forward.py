@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -562,6 +563,42 @@ class TestAppPosts:
         await _ingest(fe, _app_post())
         assert len(forwarded) == 1
         fe._on_message.assert_awaited_once()
+
+    async def test_a_card_allow_does_not_forward_the_post_again(
+        self, fe, forwarded, monkeypatch
+    ):
+        # Forwarded when it is refused and raises the card. The Allow replays
+        # it for its turn, and that copy is not forwarded a second time.
+        monkeypatch.setenv("SLACK_UNLISTED_BOTS", "ask")
+        monkeypatch.setenv("SLACK_ALERT_TARGET", "C_ALERT")
+        monkeypatch.delenv("SLACK_APPROVERS", raising=False)
+        fe._pinned_owner_sender_ids = {OWNER}
+        fe._app.client.chat_getPermalink = AsyncMock(return_value={"permalink": ""})
+        fe._app.client.chat_update = AsyncMock()
+        await _ingest(fe, _app_post(ts=f"{time.time():.6f}"))
+        assert len(forwarded) == 1
+        fe._on_message.assert_not_awaited()
+        (nonce,) = fe._bot_cards
+        await fe._on_bot_card_action(
+            {
+                "actions": [{"action_id": "cotf-bot-allow", "value": nonce}],
+                "user": {"id": OWNER},
+                "channel": {"id": "C_ALERT"},
+                "message": {"ts": "9.9"},
+            }
+        )
+        await _drain(fe)
+        fe._on_message.assert_awaited_once()
+        assert len(forwarded) == 1
+
+    @pytest.mark.parametrize(("mode", "turns"), [("ask", 0), ("drop", 0), ("allow", 1)])
+    async def test_every_unlisted_bots_mode_forwards_once(
+        self, fe, forwarded, monkeypatch, mode, turns
+    ):
+        monkeypatch.setenv("SLACK_UNLISTED_BOTS", mode)
+        await _ingest(fe, _app_post())
+        assert len(forwarded) == 1
+        assert fe._on_message.await_count == turns
 
     async def test_a_room_post_that_does_not_mention_the_bot(self, fe, forwarded):
         await _ingest(fe, _app_post(text="unrelated"))
