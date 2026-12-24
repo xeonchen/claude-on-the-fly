@@ -5534,6 +5534,12 @@ class SlackFrontend(Frontend):
         if (event.get("bot_id") or event.get("bot_profile")) and (
             await self._rooms.is_bot(sender_id)
         ):
+            logger.info(
+                "Direct forward skipped: %s/%s is a bot's own post (%s)",
+                channel,
+                ts,
+                sender_id,
+            )
             return
         # Checked and marked with no await between, so a live copy and a
         # catch-up copy of one message cannot both pass.
