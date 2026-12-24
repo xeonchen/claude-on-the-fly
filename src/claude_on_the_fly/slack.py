@@ -5523,6 +5523,12 @@ class SlackFrontend(Frontend):
         if not thread_ts and channel_type in direct_forward.DM_TYPES:
             thread_ts = ts
         self._record_watermark(channel, ts, channel_type, thread_ts)
+        # A bot's own post names its own bot user. Only an app that used a
+        # person's account carries words someone sent to the bot.
+        if (event.get("bot_id") or event.get("bot_profile")) and (
+            await self._rooms.is_bot(sender_id)
+        ):
+            return
         # Checked and marked with no await between, so a live copy and a
         # catch-up copy of one message cannot both pass.
         if ts:

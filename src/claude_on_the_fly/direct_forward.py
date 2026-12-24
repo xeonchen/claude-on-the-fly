@@ -110,8 +110,11 @@ def message_payload(
     `forwards` are the frontend's parsed shared/quoted messages; only those
     naming the message they came from (a real share) are carried, since a
     quote typed into the message is already in its text. `extra` is carried
-    only when the text field is empty.
+    only when the text field is empty. `bot_id` is set when an app posted the
+    message with the sender's account, and empty when the sender typed it.
     """
+    profile = event.get("bot_profile")
+    profile_id = profile.get("id") if isinstance(profile, dict) else ""
     shared = [
         {
             "channel": str(f.get("channel_id") or ""),
@@ -136,6 +139,7 @@ def message_payload(
         "thread_ts": event.get("thread_ts") or "",
         "sender": sender_id,
         "sender_name": sender_name,
+        "bot_id": str(event.get("bot_id") or profile_id or ""),
         "text": event.get("text", ""),
         "files": [name for name in files if name],
         "replayed": replayed,

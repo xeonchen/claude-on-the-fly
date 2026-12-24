@@ -140,7 +140,7 @@ class SlackRooms:
         self._members[channel] = (result, now + _MEMBERS_TTL)
         return result
 
-    async def _is_bot(self, user: str) -> bool:
+    async def is_bot(self, user: str) -> bool:
         """Whether `user` is a bot. Cached for good once known; a failed lookup
         counts as a human and is not cached."""
         if user == _SLACKBOT:
@@ -167,7 +167,7 @@ class SlackRooms:
         owners = self._owners()
         own = await self._self_id()
         candidates = members - owners - ({own} if own else set())
-        humans = {m for m in candidates if not await self._is_bot(m)}
+        humans = {m for m in candidates if not await self.is_bot(m)}
         return shared_room.is_shared(frozenset(humans), owners, own or "")
 
     async def owner_dm_channels(self) -> frozenset[str]:

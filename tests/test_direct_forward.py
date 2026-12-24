@@ -106,6 +106,7 @@ class TestSelects:
             "thread_ts": "",
             "sender": COLLEAGUE,
             "sender_name": "colleague",
+            "bot_id": "",
             "text": "hello",
             "files": [],
             "replayed": False,
@@ -540,6 +541,19 @@ class TestAppPosts:
         await _ingest(fe, _app_post(subtype=subtype, thread_ts="50.1"))
         assert len(forwarded) == 1
         fe._on_message.assert_not_awaited()
+
+    async def test_a_bots_own_post_is_not_forwarded(self, fe, forwarded):
+        fe._app.client.users_info = AsyncMock(
+            return_value={"user": {"name": "otherbot", "is_bot": True}}
+        )
+        await _ingest(fe, _app_post(user="U_OTHERBOT"))
+        assert forwarded == []
+
+    @pytest.mark.parametrize("fields", [{}, {"bot_id": None}])
+    async def test_the_payload_names_the_app(self, fe, forwarded, fields):
+        await _ingest(fe, _app_post(**fields))
+        ((_, payload),) = forwarded
+        assert (payload["sender"], payload["bot_id"]) == (ALLOWED, "B_APP")
 
     async def test_a_group_dm_message(self, fe, forwarded):
         await _ingest(fe, _app_post(channel="G1", channel_type="mpim", text="hi"))
