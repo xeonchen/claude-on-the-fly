@@ -13,6 +13,10 @@ The command gets no text: it reads the message at its source. Which threads are 
 is read from `slack.thread_delivery_claims`, a directory with one file per thread,
 named `*-<thread ts, dot as dash>.md`. Both settings are read for each message, so
 removing the command switches this off at once.
+
+With `slack.thread_delivery_presses` on, a button press in such a thread goes the same
+way: `ts` is then the menu message and `press` is `<channel>:<menu ts>:<block id>`, the
+key of the press's line in the press ledger, where the command finds what was pressed.
 """
 
 from __future__ import annotations
@@ -31,8 +35,11 @@ logger = logging.getLogger(__name__)
 
 COMMAND_SETTING = "SLACK_THREAD_DELIVERY_COMMAND"
 CLAIMS_SETTING = "SLACK_THREAD_DELIVERY_CLAIMS"
+PRESSES_SETTING = "SLACK_THREAD_DELIVERY_PRESSES"
 TIMEOUT_S = 40.0
 EYES_WAIT_S = 2.0
+# How long a press waits for the ✓ on its menu before it is handed over anyway.
+MARK_WAIT_S = 5.0
 
 DELIVERED = "delivered"
 NOT_HELD = "not for the command"
@@ -60,8 +67,14 @@ def command_for(thread_ts: str) -> str | None:
     return command if held else None
 
 
+def presses_on() -> bool:
+    """Whether button presses are handed over too. Off unless switched on."""
+    value = (settings.lookup(PRESSES_SETTING) or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
 async def run(
-    command: str, *, channel: str, thread_ts: str, ts: str
+    command: str, *, channel: str, thread_ts: str, ts: str, press: str = ""
 ) -> tuple[str, str]:
     """(outcome, receipt line). Delivered with no receipt means the eyes stay."""
     try:
@@ -75,9 +88,10 @@ async def run(
     except OSError as exc:
         logger.error("thread delivery: could not start the command: %s", exc)
         return FAILED, ""
-    payload = json.dumps(
-        {"channel": channel, "thread_ts": thread_ts, "ts": ts, "eyes_can_stay": True}
-    )
+    ids = {"channel": channel, "thread_ts": thread_ts, "ts": ts, "eyes_can_stay": True}
+    if press:
+        ids["press"] = press
+    payload = json.dumps(ids)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(payload.encode()), TIMEOUT_S)
     except TimeoutError:

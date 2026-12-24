@@ -14,7 +14,7 @@ import random
 import re
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -911,6 +911,14 @@ SUGGESTION_SPENT_CAP = 500
 # Why a tap turn's reply was held out of a shared room, as `shared_room.held_notice`
 # names it to the owner: "matched <this>".
 TAP_HOLD_REASON = "a turn started by a suggestion-button tap"
+# A press cut off by a stop while it was being handed over runs as a turn at the next
+# start, unless it is older than this: then its words may answer a question that has
+# moved on, and the thread is asked instead.
+PRESS_PICKUP_S = 600
+PRESS_LOST_TEXT = (
+    "A restart cut off your last button press in this thread, and that button is used "
+    "up. Please type your answer here."
+)
 # The one line a presser sees, only them, for a press that dispatched nothing.
 PRESS_NOT_COUNTED = {
     "duplicate": "This press was not counted: it repeats an earlier press.",
@@ -1406,6 +1414,23 @@ def _escape_markup(text: object) -> str:
     become a `<@U...>` / `<!channel>` mention or a `<url|label>` link.
     """
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _button_press(row: dict | None) -> ButtonPress | None:
+    """The press record a turn is given, read off its press ledger line."""
+    row = row or {}
+    return ButtonPress.from_dict(
+        {
+            "press_id": row.get("press_id"),
+            "user": row.get("user_id"),
+            "display": row.get("display"),
+            "channel_id": row.get("channel"),
+            "thread_ts": row.get("thread_ts"),
+            "menu_ts": row.get("message_ts"),
+            "pressed_ts": row.get("action_ts"),
+            "label": row.get("label"),
+        }
+    )
 
 
 def _dedupe_key(channel: str, ts: str) -> str:
@@ -2020,10 +2045,13 @@ class SlackFrontend(Frontend):
         # In-flight `slack.direct_forward_command` runs, held so they are not
         # collected mid-run. Never awaited by the message path.
         self._forward_tasks: set[asyncio.Task] = set()
-        # In-flight `slack.thread_delivery_command` runs, by (channel, ts). The
+        # In-flight `slack.thread_delivery_command` runs, by (channel, ts), and
+        # by (channel, menu ts, block id) for a press. The
         # message is not marked processed until one ends, so a copy that arrives
         # meanwhile is dropped here and one after a restart runs again.
-        self._deliveries: dict[tuple[str, str], asyncio.Task] = {}
+        self._deliveries: dict[tuple[str, ...], asyncio.Task] = {}
+        # The run over the presses the last process left, held until it ends.
+        self._press_pickup: asyncio.Task | None = None
         # From the Socket Mode `hello` frame. Catch-up skips this app's posts.
         self._app_id = ""
         self._sessions: OrderedDict[int, tuple[str, str | None]] = OrderedDict()
@@ -3272,6 +3300,7 @@ class SlackFrontend(Frontend):
             await hooks.start()
         self._on_message = on_message
         self._open_press_ledger()
+        self._start_press_pickup()
 
         @self._app.event({"type": "message"})
         async def handle_message(event):
@@ -4160,37 +4189,30 @@ class SlackFrontend(Frontend):
         ):
             drop("refused-by-hook")
             return
-        # Mirror the typed-message bookkeeping: one (channel, ts) and one
-        # suppressed flag per dispatched turn, so notify_start pairs this
-        # turn's reactions with its own message instead of the next one's.
-        self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
-        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
-        self._tap_turns[(channel, ts)] += 1
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
-        # retire, the one slow Slack call, goes last.
-        press_id = uuid4().hex
-        recorded = self._record_press(
-            {
-                "v": button_presses.LEDGER_VERSION,
-                "press_id": press_id,
-                "action_ts": action_ts,
-                "recorded_at": datetime.now(UTC).isoformat(),
-                "team_id": (body.get("team") or {}).get("id", ""),
-                "api_app_id": body.get("api_app_id", ""),
-                "user_id": sender_id,
-                "display": display,
-                "channel": channel,
-                "message_ts": ts,
-                "thread_ts": thread_ts or ts,
-                "message_user": message.get("user", ""),
-                "message_bot_id": message.get("bot_id", ""),
-                "block_id": block_id,
-                "action_id": action.get("action_id", ""),
-                "value": action.get("value", ""),
-                "label": label,
-            }
-        )
+        # retire, the one slow Slack call, goes last. A press handed to the
+        # thread's holder does await, and `PressDeliveries` covers that gap.
+        row = {
+            "v": button_presses.LEDGER_VERSION,
+            "press_id": uuid4().hex,
+            "action_ts": action_ts,
+            "recorded_at": datetime.now(UTC).isoformat(),
+            "team_id": (body.get("team") or {}).get("id", ""),
+            "api_app_id": body.get("api_app_id", ""),
+            "user_id": sender_id,
+            "display": display,
+            "channel": channel,
+            "message_ts": ts,
+            "thread_ts": thread_ts or ts,
+            "message_user": message.get("user", ""),
+            "message_bot_id": message.get("bot_id", ""),
+            "block_id": block_id,
+            "action_id": action.get("action_id", ""),
+            "value": action.get("value", ""),
+            "label": label,
+        }
+        recorded = self._record_press(row)
         if not recorded:
             drop("ledger-write-failed")
         # THE INBOUND LOG LINE, in the same shape and at the same moment a typed
@@ -4211,11 +4233,6 @@ class SlackFrontend(Frontend):
             menu,
             label,
         )
-        # Same sender marker a typed message carries, so the agent sees who
-        # pressed the button. A tap is a turn like any other, so it pays the
-        # thread's budget the same way, and is charged at the same point: a tap
-        # queued behind a running turn must be counted before the next gate check.
-        self._charge_turn(chat_id, sender_id)
         # Provenance rides in the turn's source-event block, not in the text: the
         # dispatched text stays exactly what a tap has always sent, and the block
         # says this turn was a tap on the menu at `ts`, not a message.
@@ -4228,39 +4245,171 @@ class SlackFrontend(Frontend):
             user=sender_id,
             via="button",
         )
-        await self._on_message(
-            chat_id,
-            f"{sender_marker(sender_id, display)} {label}",
-            source_event=source_event,
-            message=_message_ref(channel, ts),
-            # Only a recorded press is vouched for: the ledger line is what lets
-            # anyone check later who approved what.
-            press=ButtonPress(
-                press_id=press_id,
-                user=sender_id,
+
+        async def retire() -> None:
+            if not await self._retire_suggestion_menu(
+                body,
+                label,
+                mark="✓" if recorded else "⚠",
+                note="" if recorded else "not recorded",
+                block_id=block_id,
                 display=display,
-                channel_id=channel,
-                thread_ts=thread_ts or ts,
-                menu_ts=ts,
-                pressed_ts=action_ts,
-                label=label,
-            )
-            if recorded
-            else None,
+            ):
+                drop("retire-failed")
+
+        if recorded:
+            marked = self._start_press_delivery(source_event, key, display, retire)
+            if marked is not None:
+                await marked
+                return
+        await self._run_press_turn(
+            chat_id, source_event, display, row if recorded else None
         )
         if not recorded:
             await self._respond_ephemeral(
                 response_url, PRESS_NOT_COUNTED["ledger-write-failed"]
             )
-        if not await self._retire_suggestion_menu(
-            body,
-            label,
-            mark="✓" if recorded else "⚠",
-            note="" if recorded else "not recorded",
-            block_id=block_id,
-            display=display,
+        await retire()
+
+    async def _run_press_turn(
+        self, chat_id: int, source: SourceEvent, display: str, row: dict | None
+    ) -> None:
+        """Dispatch one press as a turn. Nothing awaits before the dispatch.
+
+        `row` is its press ledger line, or None when it has none."""
+        key = (source.channel_id, source.ts)
+        # Mirror the typed-message bookkeeping: one (channel, ts) and one
+        # suppressed flag per dispatched turn, so notify_start pairs this
+        # turn's reactions with its own message instead of the next one's.
+        self._pending_msg.setdefault(chat_id, deque()).append(key)
+        self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
+        self._tap_turns[key] += 1
+        # Same sender marker a typed message carries, so the agent sees who
+        # pressed the button. A tap is a turn like any other, so it pays the
+        # thread's budget the same way, and is charged at the same point: a tap
+        # queued behind a running turn must be counted before the next gate check.
+        self._charge_turn(chat_id, source.user)
+        await self._on_message(
+            chat_id,
+            f"{sender_marker(source.user, display)} {source.text}",
+            source_event=source,
+            message=_message_ref(*key),
+            # Only a recorded press is vouched for: the ledger line is what lets
+            # anyone check later who approved what.
+            press=_button_press(row),
+        )
+
+    @property
+    def _press_deliveries(self) -> button_presses.PressDeliveries:
+        return button_presses.PressDeliveries(
+            DATA_DIR / "state" / button_presses.DELIVERIES_NAME
+        )
+
+    def _start_press_delivery(
+        self,
+        source: SourceEvent,
+        key: button_presses.Key,
+        display: str,
+        retire: Callable[[], Awaitable[None]],
+    ) -> asyncio.Task | None:
+        """Hand a recorded press to the holder of its thread, as a typed reply is.
+
+        None when it is not one to hand over, and the caller runs the turn. Else
+        the delivery is in flight, and the task returned is the ✓ on the menu.
+        """
+        if not thread_delivery.presses_on():
+            return None
+        command = self._holder_command(
+            source, channel_type="im" if source.channel_id.startswith("D") else ""
+        )
+        # Not without its record: a stop during the run would lose the press.
+        if command is None or not self._press_deliveries.note(
+            button_presses.PressDeliveries.STARTED, key, source.thread_ts
         ):
-            drop("retire-failed")
+            return None
+        source = replace(source, press="button-pressed:" + ":".join(key))
+        marked = asyncio.create_task(retire())
+
+        def delivered() -> None:
+            self._press_deliveries.note(
+                button_presses.PressDeliveries.DELIVERED, key, source.thread_ts
+            )
+
+        async def turn(_outcome: str) -> bool:
+            await self._relay_press(source, key, display)
+            return True
+
+        async def deliver() -> None:
+            await asyncio.wait({marked}, timeout=thread_delivery.MARK_WAIT_S)
+            await self._deliver_to_thread_holder(command, source, delivered, turn)
+
+        self._track_delivery(key, deliver())
+        return marked
+
+    async def _relay_press(
+        self, source: SourceEvent, key: button_presses.Key, display: str
+    ) -> None:
+        """The turn of a press that was offered to the holder and not taken."""
+        chat_id = await self._enter_command_session(
+            source.channel_id, source.user, source.thread_ts
+        )
+        # Before the dispatch, with no await between: a turn that began is
+        # never started again by the next process.
+        self._press_deliveries.note(
+            button_presses.PressDeliveries.TURN, key, source.thread_ts
+        )
+        await self._run_press_turn(
+            chat_id, source, display, self._press_ledger.row(key)
+        )
+
+    def _start_press_pickup(self) -> None:
+        """Find the presses the last process was handing over when it stopped.
+
+        Read before this process takes a press, so none of its own is among them.
+        """
+        left = self._press_deliveries.unfinished()
+        if left:
+            self._press_pickup = asyncio.create_task(self._pick_up_presses(left))
+            self._press_pickup.add_done_callback(direct_forward.log_task_failure)
+
+    async def _pick_up_presses(self, left: list[dict]) -> None:
+        """Run each young press as a turn, once; ask again for the others."""
+        for entry in left:
+            channel, ts = entry["channel"], entry["message_ts"]
+            key = (channel, ts, entry["block_id"])
+            thread_ts = entry["thread_ts"]
+            young = time.time() - entry["at"] < PRESS_PICKUP_S
+            row = self._press_ledger.row(key) if young else None
+            logger.info(
+                "slack %s/%s: press on %s was cut off by a stop: %s",
+                channel,
+                thread_ts,
+                ts,
+                "starting its turn" if row else "asking for the answer again",
+            )
+            if row is None:
+                # Not posted (no network yet, say): the next start asks.
+                if await self._post_notice(channel, thread_ts, PRESS_LOST_TEXT):
+                    self._press_deliveries.note(
+                        button_presses.PressDeliveries.ASKED, key, thread_ts
+                    )
+                await self._unreact(channel, ts, RUNNING_EMOJI)
+                continue
+            source = SourceEvent(
+                platform="slack",
+                channel_id=channel,
+                ts=ts,
+                thread_ts=thread_ts,
+                text=row["label"],
+                user=row["user_id"],
+                via="button",
+                press="button-pressed:" + ":".join(key),
+            )
+            try:
+                await self._relay_press(source, key, row["display"])
+            except Exception:  # the others still get theirs
+                logger.exception("slack: the turn of a cut-off press did not start")
+                await self._unreact(channel, ts, RUNNING_EMOJI)
 
     def _routing_channel_ok(self, body: dict, channel: str) -> bool:
         """Whether a button's routing channel is the channel it was pressed in.
@@ -5345,19 +5494,8 @@ class SlackFrontend(Frontend):
         if key in self._deliveries:
             self._skip(True, "delivery in flight for %s/%s", *key)
             return True
-        if (
-            channel_type != "im"
-            or source.thread_ts == source.ts
-            or source.bot_id
-            or source.app_id
-        ):
-            return False
-        command = thread_delivery.command_for(source.thread_ts)
-        if (
-            command is None
-            or not self._owner_list_in_force
-            or not self._is_owner(source.user)
-        ):
+        command = self._holder_command(source, channel_type=channel_type)
+        if command is None:
             return False
         # Recorded before the run, not after: if the process stops during it, this
         # makes the thread one the next catch-up reads, from its last whole read.
@@ -5365,26 +5503,68 @@ class SlackFrontend(Frontend):
         self._record_watermark(
             source.channel_id, source.ts, channel_type, source.thread_ts
         )
-        task = asyncio.create_task(
-            self._deliver_to_thread_holder(command, event, source)
+
+        async def turn(outcome: str) -> bool:
+            # The same message again, down the path it took before this existed.
+            await self._ingest_event({**event, thread_delivery.DONE_MARK: outcome})
+            return self._is_processed(*key)
+
+        self._track_delivery(
+            key,
+            self._deliver_to_thread_holder(
+                command, source, lambda: self._mark_processed(*key), turn
+            ),
         )
+        return True
+
+    def _holder_command(self, source: SourceEvent, *, channel_type: str) -> str | None:
+        """The command for an owner's own reply or press in a held DM thread."""
+        if (
+            channel_type != "im"
+            or source.thread_ts == source.ts
+            or source.bot_id
+            or source.app_id
+        ):
+            return None
+        command = thread_delivery.command_for(source.thread_ts)
+        if (
+            command is None
+            or not self._owner_list_in_force
+            or not self._is_owner(source.user)
+        ):
+            return None
+        return command
+
+    def _track_delivery(
+        self, key: tuple[str, ...], run: Coroutine[Any, Any, None]
+    ) -> None:
+        task = asyncio.create_task(run)
         self._deliveries[key] = task
         task.add_done_callback(lambda _: self._deliveries.pop(key, None))
         task.add_done_callback(direct_forward.log_task_failure)
-        return True
 
     async def _deliver_to_thread_holder(
-        self, command: str, event: dict, source: SourceEvent
+        self,
+        command: str,
+        source: SourceEvent,
+        delivered: Callable[[], None],
+        start_turn: Callable[[str], Awaitable[bool]],
     ) -> None:
+        """Run the command; `delivered` records that it took the message, else
+        `start_turn` starts the turn and says whether one began."""
         channel, thread_ts, ts = source.channel_id, source.thread_ts, source.ts
         # The eyes a turn's message wears. Beside the run, so a slow or failed
         # reaction call holds up neither the command nor what follows it.
         eyes = asyncio.create_task(self._react(channel, ts, RUNNING_EMOJI))
         outcome, receipt = await thread_delivery.run(
-            command, channel=channel, thread_ts=thread_ts, ts=ts
+            command,
+            channel=channel,
+            thread_ts=thread_ts,
+            ts=ts,
+            press=source.press.removeprefix("button-pressed:"),
         )
         if outcome == thread_delivery.DELIVERED:
-            self._mark_processed(channel, ts)
+            delivered()
         await asyncio.wait({eyes}, timeout=thread_delivery.EYES_WAIT_S)
         eyes.cancel()
         logger.info("slack %s/%s: delivery of %s: %s", channel, thread_ts, ts, outcome)
@@ -5395,13 +5575,11 @@ class SlackFrontend(Frontend):
                     self._post_notice(channel, thread_ts, receipt),
                 )
             return
-        # The same message again, down the path it took before this existed. Its
-        # turn takes the eyes over and removes them; with no turn (held by the
+        # The turn takes the eyes over and removes them; with no turn (held by the
         # reply limit, or it raised) they come off here.
         turn = False
         try:
-            await self._ingest_event({**event, thread_delivery.DONE_MARK: outcome})
-            turn = self._is_processed(channel, ts)
+            turn = await start_turn(outcome)
         finally:
             if not turn:
                 await self._unreact(channel, ts, RUNNING_EMOJI)
@@ -7684,8 +7862,8 @@ class SlackFrontend(Frontend):
 
     async def _post_notice(
         self, channel: str, thread_ts: str | None, text: str
-    ) -> None:
-        """Post a short notice into the thread.
+    ) -> bool:
+        """Post a short notice into the thread; False when the call failed.
 
         Control-command acknowledgements, and the gate notice when its sender is
         a trusted bot with no user id to address an ephemeral message to.
@@ -7699,9 +7877,10 @@ class SlackFrontend(Frontend):
             )
         except Exception as exc:
             logger.error("post_notice: failed to post %r: %s", text, exc)
-            return
+            return False
         if resp.get("ok"):
             self._remember_sent_timestamp(resp["ts"], channel)
+        return True
 
     async def _post_ephemeral_notice(
         self,

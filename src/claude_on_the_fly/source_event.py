@@ -27,6 +27,11 @@ class SourceEvent:
     # whose `text` is the tapped label. Empty for an ordinary message, and then
     # left out of the payload, so a typed turn's block is exactly what it was.
     via: str = ""
+    # The id of a press that was first offered to `slack.thread_delivery_command`:
+    # "button-pressed:<channel>:<menu ts>:<block id>". The command's side may have
+    # it too, so whoever acts on it can tell the two are one press. Left out of the
+    # payload when empty.
+    press: str = ""
 
     @classmethod
     def from_dict(cls, value: object) -> SourceEvent | None:
@@ -59,6 +64,8 @@ class SourceEvent:
             event.pop("subtype")
         if not self.via:
             event.pop("via")
+        if not self.press:
+            event.pop("press")
         return event
 
 

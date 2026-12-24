@@ -38,6 +38,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 LEDGER_NAME = "slack.button-presses.jsonl"
 MARKER_NAME = "slack.button-presses.marker.json"
+DELIVERIES_NAME = "slack.press-deliveries.jsonl"
 LEDGER_VERSION = 1
 MARKER_VERSION = 1
 
@@ -311,6 +313,97 @@ class PressLedger:
             )
         if size > self.rotate_bytes:
             self._rotate()
+
+    def row(self, key: Key) -> dict | None:
+        """The one line recorded for `key`; None for none, for several, and for
+        a file that cannot be read."""
+        try:
+            raw = self.path.read_bytes()
+        except OSError as exc:
+            logger.warning("press ledger: cannot read %s: %s", self.path, exc)
+            return None
+        found = [r for r in _json_rows(raw) if _key_of(r) == key]
+        return found[0] if len(found) == 1 else None
+
+
+def _json_rows(raw: bytes) -> list[dict]:
+    """Every line of `raw` that is a JSON object."""
+    rows = []
+    for line in raw.split(b"\n"):
+        with contextlib.suppress(ValueError, RecursionError):
+            row = json.loads(line.decode("utf-8"))
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _key_of(row: dict) -> tuple:
+    return (row.get("channel"), row.get("message_ts"), row.get("block_id"))
+
+
+class PressDeliveries:
+    """How far each press offered to `slack.thread_delivery_command` got.
+
+    One JSON line per step, ids only; the last line for a key counts. A press
+    left at STARTED was lost to a stop of the process, and the next start picks
+    it up. Read once, at start, which also drops every finished press.
+    """
+
+    STARTED = "started"
+    DELIVERED = "delivered"
+    TURN = "turn"  # its turn began, so it is never started again
+    ASKED = "asked"  # too old to run: the thread was asked for the answer again
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def note(self, state: str, key: Key, thread_ts: str) -> bool:
+        """Record one step; False when it could not be written."""
+        channel, message_ts, block_id = key
+        row = {
+            "state": state,
+            "channel": channel,
+            "message_ts": message_ts,
+            "block_id": block_id,
+            "thread_ts": thread_ts,
+            "at": time.time(),
+        }
+        try:
+            self._write(self.path, [row], os.O_APPEND)
+        except OSError as exc:
+            logger.error("press deliveries: could not record %s: %s", state, exc)
+            return False
+        return True
+
+    def unfinished(self) -> list[dict]:
+        """The presses whose last step is STARTED, oldest first."""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            logger.error("press deliveries: cannot read %s: %s", self.path, exc)
+            return []
+        last = {_key_of(row): row for row in _json_rows(raw)}
+        left = [r for r in last.values() if r.get("state") == self.STARTED]
+        try:
+            temporary = self.path.with_name(f".{self.path.name}.tmp")
+            self._write(temporary, left, os.O_TRUNC)
+            os.replace(temporary, self.path)
+        except OSError as exc:
+            logger.error("press deliveries: could not trim %s: %s", self.path, exc)
+        return left
+
+    @staticmethod
+    def _write(path: Path, rows: list[dict], how: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | how, 0o600)
+        try:
+            # A leading newline, so a torn tail costs only its own line.
+            _write_all(fd, "".join("\n" + json.dumps(r) for r in rows).encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 _ISO_SECONDS = "%Y-%m-%dT%H:%M:%SZ"

@@ -733,6 +733,10 @@ slack:
   # the command switches this off from the next message, with no restart.
   # thread_delivery_command: /path/to/deliver-script
   # thread_delivery_claims: /path/to/held-threads
+  # Hand an owner's button press in such a thread to the command too, once it is in the
+  # press ledger. `ts` is then the menu message, and the input also has `press`:
+  # "<channel>:<menu ts>:<block id>", the key of its ledger line. Off by default.
+  # thread_delivery_presses: false
   # What a reply may not say where someone besides an owner can read it (a channel, a
   # group DM, a colleague's DM with the bot). A reply naming one of these, matching one
   # of the patterns, or linking into an owner's DM is not posted there: the room gets
