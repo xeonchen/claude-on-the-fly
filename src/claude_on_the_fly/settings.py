@@ -1447,6 +1447,8 @@ _WEAKENING_SETS: dict[str, str | None] = {
     "slack.allowed_senders": ",",
     # An approver can widen permissions at runtime from a card.
     "slack.approvers": ",",
+    # An owner answers every card and may start jobs; the list outranks approvers.
+    "slack.owner_senders": ",",
     "telegram.approvers": ",",
     # Ports a jailed turn may reach on loopback, and ports the egress proxy
     # tunnels.

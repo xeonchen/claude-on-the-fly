@@ -207,6 +207,11 @@ PROFILE = "sandbox: {mode: jail, profiles: {p: {hosts: [a.example]%s}}%s}\n"
             "slack.alert_target: C1 -> (unset)",
         ),
         (
+            "slack: {owner_senders: [U1]}",
+            "slack: {owner_senders: [U1, U2]}",
+            "slack.owner_senders: +U2",
+        ),
+        (
             "slack: {silent_senders: [B1]}",
             "slack: {silent_senders: []}",
             "slack.silent_senders: -B1",
