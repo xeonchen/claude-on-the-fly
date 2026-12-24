@@ -527,6 +527,25 @@ async def test_a_card_allow_never_lends_an_app_the_person_it_names():
     _assert_the_app_spoke_as_itself(fe)
 
 
+async def test_a_listed_app_speaks_as_itself_too():
+    fe = _frontend_with_owner()
+    fe._pinned_allowed_bot_ids = {"B_FLOW"}
+    await fe._ingest_event(_person_post())
+    _assert_the_app_spoke_as_itself(fe)
+
+
+async def test_a_listed_apps_channel_session_does_not_depend_on_its_sender_id():
+    # The same room and thread give the same session, whichever id a post
+    # carries, so a thread the app opened before keeps its session.
+    fe = _frontend_with_owner()
+    fe._pinned_allowed_bot_ids = {"B_FLOW"}
+    root = f"{time.time():.6f}"
+    await fe._ingest_event(_post(thread_ts=root))
+    await fe._ingest_event(_person_post(ts=time.time() + 1, thread_ts=root))
+    first, second = fe._on_message.await_args_list  # type: ignore[union-attr]
+    assert first.args[0] == second.args[0]
+
+
 async def test_a_silenced_person_stays_silenced_through_an_admitted_app(monkeypatch):
     monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
     fe = _frontend(silent_sender_ids={"U_PERSON"})

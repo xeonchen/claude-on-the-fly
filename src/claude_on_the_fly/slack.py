@@ -5996,17 +5996,15 @@ class SlackFrontend(Frontend):
         if not channel:
             self._skip(True, "no channel in event")
             return
-        # A trusted bot post may carry no `user`, so its bot id is the
-        # sender: the same id the allowlist keyed on, and the id the DM
-        # workspace is named after. A human post's sender is its user id,
-        # and an empty one is nobody -- never admitted, `*` included.
-        sender_id: str = (user_id or bot_id) if is_bot_post else user_id
-        # Decided once, here, ahead of every gate below that can answer.
-        silent = self._is_silent(sender_id, bot_id)
-        if is_bot_post and self._implied_policy_applies(bot_id):
-            # Let in without a listing (a card's Allow, or `unlisted_bots: allow`):
-            # the app speaks as itself, never as the user its post names.
-            sender_id = bot_id
+        # Decided once, here, ahead of every gate below that can answer. Both
+        # ids count: silencing a person also silences an app using the account.
+        silent = self._is_silent(user_id or bot_id, bot_id)
+        # A bot post's sender is its bot id, listed or not: the same id the
+        # allowlist keyed on, and the id the DM workspace is named after. The
+        # app speaks as itself, never as the user its post names. A human
+        # post's sender is its user id, and an empty one is nobody -- never
+        # admitted, `*` included.
+        sender_id: str = bot_id if is_bot_post else user_id
         # What the sender typed. A Continue replay carries it under a private key,
         # because the bridge puts `$continue` in front of the replay's text, and
         # that key survives the failed-event store with the rest of the dict.
@@ -8878,9 +8876,7 @@ class SlackFrontend(Frontend):
         await self._resolve_session_metadata(
             session_id,
             sender,
-            bot_id
-            if is_trusted_bot and self._implied_policy_applies(bot_id)
-            else event.get("user") or bot_id,
+            bot_id if is_trusted_bot else event.get("user") or bot_id,
             channel,
             channel_type,
             thread_ts,
