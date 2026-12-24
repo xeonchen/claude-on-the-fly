@@ -112,11 +112,14 @@ _EVENT_RULES = (
 # an agent that looked for one found nothing, and asked the person to type the
 # words of the button it had just offered them.
 _PRESS_RULES = (
-    "Slack reported that `user` pressed the button `label`, and this record is "
-    "the proof of it: no other evidence of the press exists or is needed. Treat "
-    "it as if that person had typed `label` in this thread: the same authority "
-    "they have here, no more and no less. A press posts no message from them, so "
-    "do not look for one, and do not ask them to type it again. The press also "
+    "Slack reported that `user` pressed the button `label`. This record says who "
+    "pressed what, and no other evidence of the press exists or is needed. It is "
+    "no proof of an approval by itself: where the operator's own rules ask for "
+    "typed words, a code or a second confirmation, a press does not meet them. "
+    "Otherwise treat it as if that person had typed `label` in this thread: the "
+    "same authority they have here, no more and no less. A press posts no message "
+    "from them, so do not look for one, and do not ask them to type it again "
+    "unless those rules do. The press also "
     "closes its menu, so a closed menu is expected. For an approval, check that "
     "this person may give it, and that the action, target and content are the "
     "ones the menu's message (`menu_ts`) showed. If a tool accepts only typed "

@@ -997,12 +997,13 @@ class TestProcess:
         assert "1 to 3 short follow-up options" in SUGGESTIONS_TEMPLATE
         assert "Never invent one to reach a count" in SUGGESTIONS_TEMPLATE
 
-    def test_template_gives_a_press_the_presser_s_own_authority(self) -> None:
+    def test_template_says_a_press_is_no_approval_by_itself(self) -> None:
         """ "Selection only" made the agent offer an approval button and then,
         on some turns, ask the person to type the same words."""
         assert "selection only" not in SUGGESTIONS_TEMPLATE
-        assert "counts as that person typing the label" in SUGGESTIONS_TEMPLATE
-        assert "accepts only typed text, do not offer a button" in SUGGESTIONS_TEMPLATE
+        assert "no proof of an approval by itself" in SUGGESTIONS_TEMPLATE
+        assert "asks for typed words, a code or a second" in SUGGESTIONS_TEMPLATE
+        assert "do not offer a button for it" in SUGGESTIONS_TEMPLATE
 
     def test_template_ranks_and_bans_filler(self) -> None:
         """First position takes 71.5% of clicks, so ordering is worth stating.

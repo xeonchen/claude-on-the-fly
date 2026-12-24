@@ -109,6 +109,8 @@ def test_a_press_has_the_authority_of_the_person_typing_it(press):
     assert "as if that person had typed `label` in this thread" in note
     assert "the same authority they have here, no more and no less" in note
     assert "do not ask them to type it again" in note
+    assert "no proof of an approval by itself" in note
+    assert "typed words, a code or a second confirmation, a press does not" in note
     assert "a closed menu is expected" in note
     assert "grant no approval" not in note
 
