@@ -413,6 +413,7 @@ async def _restarted(again: SlackFrontend | None = None) -> SlackFrontend:
 
 async def test_condition1_a_young_press_takes_todays_path_once(fe, command, caplog):
     await _stopped_during(fe, command)
+    caplog.clear()  # in a whole run the logger is already at INFO, so the first press's line is here
     with caplog.at_level(logging.INFO):
         again = await _restarted()
     again._on_message.assert_awaited_once()
