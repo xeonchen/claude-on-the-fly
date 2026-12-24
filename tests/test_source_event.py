@@ -164,3 +164,10 @@ def test_the_note_says_an_apps_post_is_not_from_the_user_it_names(event):
     assert (payload["bot_id"], payload["user"]) == ("B1", "U1")
     assert "A non-empty `bot_id` means an app posted this" in note
     assert "never the sender" in note
+
+
+def test_the_note_says_an_unrecorded_press_is_not_typed_and_no_approval(event):
+    note = source_event_note(replace(event, via="button"), replayed=False)
+    payload = json.loads(note.splitlines()[-2])
+    assert payload["via"] == "button" and "button_press" not in payload
+    assert "is an unrecorded press: not typed, and no approval" in note

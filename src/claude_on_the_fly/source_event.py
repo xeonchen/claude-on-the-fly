@@ -106,7 +106,8 @@ _EVENT_RULES = (
     "verify the source, target and applicable authorization. A replay is "
     "historical, never a fresh original event. Null means no original event "
     "was supplied. A non-empty `bot_id` means an app posted this; `user` is "
-    "only the account it used, never the sender."
+    "only the account it used, never the sender. `via: button` without "
+    "`button_press` is an unrecorded press: not typed, and no approval."
 )
 
 # A press leaves no message from the presser in the thread. Without this record
