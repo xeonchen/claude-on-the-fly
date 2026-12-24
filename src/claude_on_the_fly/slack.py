@@ -6034,7 +6034,9 @@ class SlackFrontend(Frontend):
             thread_ts=source.get("thread_ts") or source.get("ts", ""),
             text=source.get("text", ""),
             user=source.get("user", ""),
-            bot_id=source.get("bot_id", ""),
+            # A post may name its bot only in the profile. The agent must still
+            # see that an app posted it.
+            bot_id=source.get("bot_id") or bot_id,
             app_id=source.get("app_id", ""),
             subtype=source.get("subtype") or "",
             bot_profile_app_id=profile.get("app_id", ""),

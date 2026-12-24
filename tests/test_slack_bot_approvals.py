@@ -534,6 +534,16 @@ async def test_a_listed_app_speaks_as_itself_too():
     _assert_the_app_spoke_as_itself(fe)
 
 
+async def test_a_bot_named_only_in_the_profile_reaches_the_source_block():
+    fe = _frontend_with_owner()
+    fe._pinned_allowed_bot_ids = {"B_FLOW"}
+    event = _person_post()
+    del event["bot_id"]
+    await fe._ingest_event(event)
+    source = fe._on_message.call_args.kwargs["source_event"]  # type: ignore[union-attr]
+    assert source.bot_id == "B_FLOW"
+
+
 async def test_a_listed_apps_channel_session_does_not_depend_on_its_sender_id():
     # The same room and thread give the same session, whichever id a post
     # carries, so a thread the app opened before keeps its session.
