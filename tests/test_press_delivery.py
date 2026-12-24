@@ -443,6 +443,22 @@ async def test_condition1_an_old_press_is_asked_again_in_one_line(
     assert _posts(await _restarted()) == []
 
 
+@pytest.mark.parametrize("change", ["owner", "blocked"])
+async def test_a_press_of_someone_no_longer_owner_runs_no_turn_after_a_restart(
+    fe, command, monkeypatch, change
+):
+    await _stopped_during(fe, command)
+    again = _make()
+    if change == "owner":
+        monkeypatch.setenv("SLACK_OWNER_SENDER_IDS", OTHER)
+    else:
+        again._pinned_blocked_senders = {OWNER}
+    await _restarted(again)
+    again._on_message.assert_not_called()
+    assert _posts(again) == [LOST % ' "Q-BLC A"']
+    assert _states()[-1] == "asked"
+
+
 async def test_condition1_a_question_that_could_not_be_posted_is_asked_next_time(
     fe, command, monkeypatch
 ):

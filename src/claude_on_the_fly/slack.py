@@ -4402,16 +4402,22 @@ class SlackFrontend(Frontend):
             key = (channel, ts, entry["block_id"])
             thread_ts = entry["thread_ts"]
             try:
-                young = time.time() - entry["at"] < PRESS_PICKUP_S
                 row = self._press_ledger.row(key)
+                # The lists may have changed since the press, so the owner check
+                # (which reads the blocklist too) is made again.
+                runs = (
+                    row is not None
+                    and time.time() - entry["at"] < PRESS_PICKUP_S
+                    and self._is_owner(row["user_id"])
+                )
                 logger.info(
                     "slack %s/%s: press on %s was cut off by a stop: %s",
                     channel,
                     thread_ts,
                     ts,
-                    "starting its turn" if young and row else "asking again",
+                    "starting its turn" if runs else "asking again",
                 )
-                if not young or row is None:
+                if row is None or not runs:
                     asks.append(self._ask_again(key, thread_ts, row))
                     continue
                 if channel.startswith("D"):
