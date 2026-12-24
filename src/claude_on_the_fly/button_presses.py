@@ -384,7 +384,11 @@ class PressDeliveries:
         except OSError as exc:
             logger.error("press deliveries: cannot read %s: %s", self.path, exc)
             return []
-        last = {_key_of(row): row for row in _json_rows(raw)}
+        rows = [row for row in _json_rows(raw) if self._is_step(row)]
+        odd = sum(1 for line in raw.split(b"\n") if line) - len(rows)
+        if odd:
+            logger.error("press deliveries: dropped %d line(s) of %s", odd, self.path)
+        last = {_key_of(row): row for row in rows}
         left = [r for r in last.values() if r.get("state") == self.STARTED]
         try:
             temporary = self.path.with_name(f".{self.path.name}.tmp")
@@ -393,6 +397,15 @@ class PressDeliveries:
         except OSError as exc:
             logger.error("press deliveries: could not trim %s: %s", self.path, exc)
         return left
+
+    @staticmethod
+    def _is_step(row: dict) -> bool:
+        """Four text ids and a number for the time, as `note` writes them."""
+        ids = (*_key_of(row), row.get("thread_ts"))
+        return all(isinstance(i, str) for i in ids) and type(row.get("at")) in (
+            int,
+            float,
+        )
 
     @staticmethod
     def _write(path: Path, rows: list[dict], how: int) -> None:

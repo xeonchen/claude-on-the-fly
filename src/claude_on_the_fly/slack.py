@@ -915,10 +915,14 @@ TAP_HOLD_REASON = "a turn started by a suggestion-button tap"
 # start, unless it is older than this: then its words may answer a question that has
 # moved on, and the thread is asked instead.
 PRESS_PICKUP_S = 600
+# "May": a press whose delivery could not be recorded as done is asked for too.
 PRESS_LOST_TEXT = (
-    "A restart cut off your last button press in this thread, and that button is used "
-    "up. Please type your answer here."
+    "A restart may have cut off your button press{button}. "
+    "Please type your answer here if nobody has acted on it."
 )
+# The waits between tries of that line, about two and a half minutes in all. A
+# judgment: a network that comes back slowly after a reboot, not one that stays away.
+PRESS_ASK_PAUSES_S = (5.0, 30.0, 120.0)
 # The one line a presser sees, only them, for a press that dispatched nothing.
 PRESS_NOT_COUNTED = {
     "duplicate": "This press was not counted: it repeats an earlier press.",
@@ -1431,6 +1435,14 @@ def _button_press(row: dict | None) -> ButtonPress | None:
             "label": row.get("label"),
         }
     )
+
+
+def _button_name(row: dict | None) -> str:
+    """` "<label>"` of a press ledger line, or nothing. Letters, digits and hyphens
+    only: no mention, link (a bare `a.example` is one), emoji or markup is left."""
+    label = (row or {}).get("label")
+    words = re.sub(r"[^\w-]|_", " ", label).split() if isinstance(label, str) else []
+    return f' "{" ".join(words)[:75]}"' if words else ""
 
 
 def _dedupe_key(channel: str, ts: str) -> str:
@@ -2050,7 +2062,9 @@ class SlackFrontend(Frontend):
         # message is not marked processed until one ends, so a copy that arrives
         # meanwhile is dropped here and one after a restart runs again.
         self._deliveries: dict[tuple[str, ...], asyncio.Task] = {}
-        # The run over the presses the last process left, held until it ends.
+        # The presses the last process left, read at start; and the run over them,
+        # which the first `hello` starts, held until it ends.
+        self._cut_off_presses: list[dict] = []
         self._press_pickup: asyncio.Task | None = None
         # From the Socket Mode `hello` frame. Catch-up skips this app's posts.
         self._app_id = ""
@@ -3300,7 +3314,7 @@ class SlackFrontend(Frontend):
             await hooks.start()
         self._on_message = on_message
         self._open_press_ledger()
-        self._start_press_pickup()
+        self._read_cut_off_presses()
 
         @self._app.event({"type": "message"})
         async def handle_message(event):
@@ -4362,54 +4376,79 @@ class SlackFrontend(Frontend):
             chat_id, source, display, self._press_ledger.row(key)
         )
 
-    def _start_press_pickup(self) -> None:
+    def _read_cut_off_presses(self) -> None:
         """Find the presses the last process was handing over when it stopped.
 
         Read before this process takes a press, so none of its own is among them.
+        Whatever is wrong with the record, the bridge still starts.
         """
-        left = self._press_deliveries.unfinished()
+        try:
+            self._cut_off_presses = self._press_deliveries.unfinished()
+        except Exception:
+            logger.exception("slack: could not read the presses a stop cut off")
+
+    def _start_press_pickup(self) -> None:
+        """Run what `_read_cut_off_presses` found, once, now that Slack answers."""
+        left, self._cut_off_presses = self._cut_off_presses, []
         if left:
             self._press_pickup = asyncio.create_task(self._pick_up_presses(left))
             self._press_pickup.add_done_callback(direct_forward.log_task_failure)
 
     async def _pick_up_presses(self, left: list[dict]) -> None:
         """Run each young press as a turn, once; ask again for the others."""
+        asks = []
         for entry in left:
             channel, ts = entry["channel"], entry["message_ts"]
             key = (channel, ts, entry["block_id"])
             thread_ts = entry["thread_ts"]
-            young = time.time() - entry["at"] < PRESS_PICKUP_S
-            row = self._press_ledger.row(key) if young else None
-            logger.info(
-                "slack %s/%s: press on %s was cut off by a stop: %s",
-                channel,
-                thread_ts,
-                ts,
-                "starting its turn" if row else "asking for the answer again",
-            )
-            if row is None:
-                # Not posted (no network yet, say): the next start asks.
-                if await self._post_notice(channel, thread_ts, PRESS_LOST_TEXT):
-                    self._press_deliveries.note(
-                        button_presses.PressDeliveries.ASKED, key, thread_ts
-                    )
-                await self._unreact(channel, ts, RUNNING_EMOJI)
-                continue
-            source = SourceEvent(
-                platform="slack",
-                channel_id=channel,
-                ts=ts,
-                thread_ts=thread_ts,
-                text=row["label"],
-                user=row["user_id"],
-                via="button",
-                press="button-pressed:" + ":".join(key),
-            )
             try:
+                young = time.time() - entry["at"] < PRESS_PICKUP_S
+                row = self._press_ledger.row(key)
+                logger.info(
+                    "slack %s/%s: press on %s was cut off by a stop: %s",
+                    channel,
+                    thread_ts,
+                    ts,
+                    "starting its turn" if young and row else "asking again",
+                )
+                if not young or row is None:
+                    asks.append(self._ask_again(key, thread_ts, row))
+                    continue
+                if channel.startswith("D"):
+                    # Only DM presses are recorded. Without this a failed lookup
+                    # would put the turn in another workspace than the DM's.
+                    self._channel_types[channel] = "im"
+                source = SourceEvent(
+                    platform="slack",
+                    channel_id=channel,
+                    ts=ts,
+                    thread_ts=thread_ts,
+                    text=row["label"],
+                    user=row["user_id"],
+                    via="button",
+                    press="button-pressed:" + ":".join(key),
+                )
                 await self._relay_press(source, key, row["display"])
             except Exception:  # the others still get theirs
                 logger.exception("slack: the turn of a cut-off press did not start")
                 await self._unreact(channel, ts, RUNNING_EMOJI)
+        # Last and side by side, so the pauses of one hold up no other press.
+        await asyncio.gather(*asks)
+
+    async def _ask_again(
+        self, key: button_presses.Key, thread_ts: str, row: dict | None
+    ) -> None:
+        """Ask the thread for the answer of a press that may be lost."""
+        text = PRESS_LOST_TEXT.format(button=_button_name(row))
+        for pause in (0, *PRESS_ASK_PAUSES_S):
+            await asyncio.sleep(pause)
+            if await self._post_notice(key[0], thread_ts, text):
+                self._press_deliveries.note(
+                    button_presses.PressDeliveries.ASKED, key, thread_ts
+                )
+                break
+        # Never posted: it stays recorded, and the next start asks.
+        await self._unreact(key[0], key[1], RUNNING_EMOJI)
 
     def _routing_channel_ok(self, body: dict, channel: str) -> bool:
         """Whether a button's routing channel is the channel it was pressed in.
@@ -5626,6 +5665,9 @@ class SlackFrontend(Frontend):
                 )
                 self._identity_mismatch = True
             self._app_id = app_id
+        # Before the catch-up, so a press comes ahead of a reply typed after it.
+        if not self._identity_mismatch:
+            self._start_press_pickup()
         # This hello's scan does what a pending retry would; if it too leaves
         # the DM pass unfinished, it arms the next one.
         self._cancel_catchup_retry()

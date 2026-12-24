@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,6 +17,8 @@ import pytest
 from claude_on_the_fly import slack as slack_mod
 from claude_on_the_fly import thread_delivery
 from claude_on_the_fly.slack import SlackFrontend, _session_key
+from claude_on_the_fly.source_event import SourceEvent
+from claude_on_the_fly.turns import PendingTurn
 
 OWNER = "U_OWNER"
 OTHER = "U_OTHER"
@@ -26,6 +29,10 @@ KEY = f"D1:{MENU}:{BLOCK}"
 CHAT = _session_key("D1", ROOT)
 STAY = """echo '{"eyes_stay": true}'"""
 RECEIPT = """echo '{"receipt": "got it"}'"""
+LOST = (
+    "A restart may have cut off your button press%s. "
+    "Please type your answer here if nobody has acted on it."
+)
 
 
 def _make() -> SlackFrontend:
@@ -57,6 +64,7 @@ def fe(monkeypatch, tmp_path) -> SlackFrontend:
     monkeypatch.setenv("SLACK_OWNER_SENDER_IDS", OWNER)
     monkeypatch.setenv(thread_delivery.CLAIMS_SETTING, str(tmp_path))
     monkeypatch.setenv(thread_delivery.PRESSES_SETTING, "true")
+    monkeypatch.setattr(slack_mod, "PRESS_ASK_PAUSES_S", (0.01, 0.02), raising=False)
     return _make()
 
 
@@ -394,8 +402,9 @@ async def _stopped_during(fe: SlackFrontend, command) -> None:
     assert _states() == ["started"]
 
 
-async def _restarted() -> SlackFrontend:
-    again = _make()
+async def _restarted(again: SlackFrontend | None = None) -> SlackFrontend:
+    again = again or _make()
+    again._read_cut_off_presses()
     again._start_press_pickup()
     if again._press_pickup is not None:
         await again._press_pickup
@@ -426,7 +435,7 @@ async def test_condition1_an_old_press_is_asked_again_in_one_line(
     monkeypatch.setattr(slack_mod, "PRESS_PICKUP_S", 0)
     again = await _restarted()
     again._on_message.assert_not_called()
-    assert _posts(again) == [slack_mod.PRESS_LOST_TEXT]
+    assert _posts(again) == [LOST % ' "Q-BLC A"']
     post = again._app.client.chat_postMessage.call_args.kwargs
     assert (post["channel"], post["thread_ts"]) == ("D1", ROOT)
     assert _eyes(again) == (0, 1)
@@ -440,14 +449,33 @@ async def test_condition1_a_question_that_could_not_be_posted_is_asked_next_time
     monkeypatch.setattr(slack_mod, "PRESS_PICKUP_S", 0)
     again = _make()
     again._app.client.chat_postMessage.side_effect = OSError("no network")
-    again._start_press_pickup()
-    await again._press_pickup
-    assert _posts(await _restarted()) == [slack_mod.PRESS_LOST_TEXT]
+    await _restarted(again)
+    assert len(_posts(again)) == 3  # one try and one after each pause, no more
+    assert _states() == ["started"]
+    assert _posts(await _restarted()) == [LOST % ' "Q-BLC A"']
 
 
-async def test_condition1_the_start_of_the_bridge_does_the_pick_up(fe, command):
+async def test_h1_a_post_that_fails_is_tried_again_and_holds_nothing_up(
+    fe, command, monkeypatch
+):
+    monkeypatch.setattr(slack_mod, "PRESS_ASK_PAUSES_S", (0.2, 0.2))
     await _stopped_during(fe, command)
+    await _stopped_after_another(fe, command)
+    path = slack_mod.DATA_DIR / "state/slack.press-deliveries.jsonl"
+    old, young = _rows(path.name)
+    path.write_text(json.dumps({**old, "at": 1}) + "\n" + json.dumps(young) + "\n")
     again = _make()
+    turn_at: list[int] = []
+    again._on_message.side_effect = lambda *a, **k: turn_at.append(len(_posts(again)))
+    ok = {"ok": True, "ts": "9.9"}
+    again._app.client.chat_postMessage.side_effect = [OSError("no network"), ok]
+    await _restarted(again)
+    assert turn_at == [0]  # the young press did not wait for the older one's post
+    assert _posts(again) == [LOST % ' "Q-BLC A"'] * 2
+    assert _states()[-1] == "asked"
+
+
+async def _start(again: SlackFrontend) -> AsyncMock:
     on_message = AsyncMock()
     with (
         patch.object(slack_mod, "AsyncSocketModeHandler") as handler,
@@ -456,8 +484,179 @@ async def test_condition1_the_start_of_the_bridge_does_the_pick_up(fe, command):
     ):
         handler.return_value.start_async = AsyncMock()
         await again.start(on_message)
+        await asyncio.sleep(0.05)
+    return on_message
+
+
+async def _hello(again: SlackFrontend) -> None:
+    with patch.object(again, "_start_catchup"):
+        await again._on_socket_message(MagicMock(), {"type": "hello"}, None)
+    if again._press_pickup is not None:
         await again._press_pickup
+
+
+async def test_h1_the_pick_up_waits_for_the_hello_and_runs_once(fe, command):
+    await _stopped_during(fe, command)
+    again = _make()
+    on_message = await _start(again)
+    on_message.assert_not_called()  # read, but not run: no connection yet
+    # A press this process takes before the hello is not one the last one left.
+    command(STAY)
+    await _do(again, _press(block="menu-b"))
+    await _hello(again)
+    await _hello(again)
+    sources = [c.kwargs["source_event"].press for c in on_message.call_args_list]
+    assert sources == [f"button-pressed:{KEY}"]
+
+
+async def test_h1_a_hello_for_another_app_runs_nothing(fe, command):
+    await _stopped_during(fe, command)
+    again = _make()
+    again._read_cut_off_presses()
+    again._app_token = "xapp-1-A111-1-x"
+    hello = {"type": "hello", "connection_info": {"app_id": "A222"}}
+    with patch.object(again, "_start_catchup"):
+        await again._on_socket_message(MagicMock(), hello, None)
+    assert again._press_pickup is None
+
+
+async def test_h1_the_turn_runs_in_the_dms_workspace_without_a_lookup(fe, command):
+    await _stopped_during(fe, command)
+    again = _make()
+    again._app.client.conversations_info.side_effect = OSError("no network")
+    await _restarted(again)
+    again._on_message.assert_awaited_once()
+    assert again.workspace_name(CHAT) == f"slack/dm/{OWNER}"
+
+
+GOOD = {
+    "state": "started",
+    "channel": "D1",
+    "message_ts": MENU,
+    "block_id": BLOCK,
+    "thread_ts": ROOT,
+}
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"channel": ["D1"]},
+        {"channel": None},
+        {"message_ts": 7},
+        {"block_id": {"a": 1}},
+        {"thread_ts": None},
+        {"at": "yesterday"},
+        {"at": None},
+        {"at": True},
+        "[1, 2]",
+        '{"state": "sta',
+    ],
+)
+async def test_h2_an_odd_line_costs_no_other_press(fe, command, caplog, odd):
+    await _stopped_during(fe, command)
+    path = slack_mod.DATA_DIR / "state/slack.press-deliveries.jsonl"
+    if isinstance(odd, dict):
+        odd = json.dumps({**GOOD, "at": time.time(), "block_id": "x", **odd})
+    path.write_text(odd + "\n" + path.read_text())
+    again = _make()
+    on_message = await _start(again)
+    await _hello(again)
     on_message.assert_awaited_once()
+    assert on_message.call_args.kwargs["source_event"].press == f"button-pressed:{KEY}"
+    assert _posts(again) == []
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "dropped 1 line" in errors[0]
+
+
+async def test_h2_an_unreadable_record_is_an_error_line_and_the_bridge_listens(
+    fe, command, caplog
+):
+    (slack_mod.DATA_DIR / "state/slack.press-deliveries.jsonl").mkdir(parents=True)
+    again = _make()
+    await _start(again)
+    assert again._app.event.called
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("cannot read" in e for e in errors)
+
+
+async def test_h2_nothing_in_the_record_reaches_start(fe, monkeypatch, caplog):
+    def broken(_self):
+        raise TypeError("something not thought of")
+
+    monkeypatch.setattr(slack_mod.button_presses.PressDeliveries, "unfinished", broken)
+    again = _make()
+    await _start(again)
+    assert again._app.event.called and again._app.action.called
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+async def test_h2_one_failing_press_does_not_stop_the_next(fe, command, caplog):
+    await _stopped_during(fe, command)
+    await _stopped_after_another(fe, command)
+    path = slack_mod.DATA_DIR / "state/slack.button-presses.jsonl"
+    first, second = _ledger()
+    del first["user_id"]
+    path.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n")
+    again = await _restarted()
+    again._on_message.assert_awaited_once()
+    press = again._on_message.call_args.kwargs["source_event"].press
+    assert press.endswith(":menu-b")
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "label, named",
+    [
+        ("Q-BLC A", ' "Q-BLC A"'),
+        ("加，現在", ' "加 現在"'),
+        ("<@U123> <!channel> @here #general", ' "U123 channel here general"'),
+        ("<https://x.example/a|go>", ' "https x example a go"'),
+        ("see x.example", ' "see x example"'),
+        ("*b* _i_ ~s~ `c` :eyes: &lt;\n> q", ' "b i s c eyes lt q"'),
+        ("***", ""),
+        ("", ""),
+        (None, ""),
+        ("a" * 200, f' "{"a" * 75}"'),
+    ],
+)
+async def test_the_line_names_the_button_with_no_markup(
+    fe, command, monkeypatch, label, named
+):
+    await _stopped_during(fe, command)
+    monkeypatch.setattr(slack_mod, "PRESS_PICKUP_S", 0)
+    path = slack_mod.DATA_DIR / "state/slack.button-presses.jsonl"
+    path.write_text(json.dumps({**_ledger()[0], "label": label}) + "\n")
+    assert _posts(await _restarted()) == [LOST % named]
+
+
+# --- the saved turn
+
+
+def test_m4_a_typed_turn_is_saved_as_the_installed_version_saves_it():
+    """0a6a6a6 reads no source at all from a block with a field it does not know, so
+    an empty `press` is left out. The text below is what 0a6a6a6 itself writes."""
+    saved = (
+        '{"turn_id": "t1", "chat_id": 7, "text": "do the thing", "route": '
+        '{"channel": "C1"}, "session": null, "compact": false, "phase": "queued", '
+        '"recorded_at": 1000.0, "replays": 0, "source_event": {"platform": '
+        '"slack", "channel_id": "C1", "ts": "1.5", "thread_ts": "1.0", "text": '
+        '"original", "user": "", "bot_id": "", "app_id": "", "subtype": "", '
+        '"bot_profile_app_id": "", "bot_profile_user_id": "", "is_forwarded": false, "is_replayed": false, "via": ""}}'
+    )
+    turn = PendingTurn(
+        chat_id=7,
+        text="do the thing",
+        turn_id="t1",
+        recorded_at=1000.0,
+        route={"channel": "C1"},
+        source_event=SourceEvent("slack", "C1", "1.5", "1.0", "original"),
+    )
+    assert json.dumps(turn.to_dict()) == saved
+    assert PendingTurn.from_dict(json.loads(saved)) == turn
+    assert turn.source_event is not None
+    pressed = replace(turn, source_event=replace(turn.source_event, press="k"))
+    assert PendingTurn.from_dict(pressed.to_dict()) == pressed
 
 
 @pytest.mark.parametrize("body", ["exit 1", STAY])
@@ -483,7 +682,7 @@ async def test_a_press_without_its_ledger_line_is_asked_again(fe, command):
     path.write_text(path.read_text() * 2)  # two lines: which one is his?
     again = await _restarted()
     again._on_message.assert_not_called()
-    assert _posts(again) == [slack_mod.PRESS_LOST_TEXT]
+    assert _posts(again) == [LOST % ""]
 
 
 async def test_the_record_keeps_only_the_open_ones_over_a_restart(fe, command):

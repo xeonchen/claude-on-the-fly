@@ -107,6 +107,10 @@ class PendingTurn:
     press: ButtonPress | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        source = asdict(self.source_event) if self.source_event is not None else None
+        # A version without the field drops a whole block that has it.
+        if source is not None and not source["press"]:
+            del source["press"]
         return {
             "turn_id": self.turn_id,
             "chat_id": self.chat_id,
@@ -117,10 +121,8 @@ class PendingTurn:
             "phase": self.phase,
             "recorded_at": self.recorded_at,
             "replays": self.replays,
-            "source_event": asdict(self.source_event)
-            if self.source_event is not None
-            else None,
             "press": asdict(self.press) if self.press is not None else None,
+            "source_event": source,
         }
 
     @classmethod
