@@ -5665,7 +5665,8 @@ class SlackFrontend(Frontend):
                 )
                 self._identity_mismatch = True
             self._app_id = app_id
-        # Before the catch-up, so a press comes ahead of a reply typed after it.
+        # Starts before the catch-up, but only starts: a reply typed after the press
+        # goes by code and can still arrive first.
         if not self._identity_mismatch:
             self._start_press_pickup()
         # This hello's scan does what a pending retry would; if it too leaves
