@@ -491,7 +491,15 @@ def _frontend_with_owner(owner: str = "U_PERSON") -> SlackFrontend:
     return fe
 
 
-def _assert_the_app_spoke_as_itself(fe: SlackFrontend) -> None:
+def _close_the_account(fe: SlackFrontend) -> None:
+    fe._app.client.users_info = AsyncMock(  # type: ignore[invalid-assignment]
+        return_value={"user": {"is_bot": False, "deleted": True}}
+    )
+
+
+def _assert_the_app_spoke_as_itself(
+    fe: SlackFrontend, *, looked_up: bool = False
+) -> None:
     fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
     _, text = fe._on_message.call_args.args  # type: ignore[union-attr]
     assert "[from-id: B_FLOW]" in text
@@ -500,31 +508,38 @@ def _assert_the_app_spoke_as_itself(fe: SlackFrontend) -> None:
     assert set(fe._account_senders.values()) == {"B_FLOW"}
     # The id a DM's workspace is named after.
     assert fe._resolve_session_metadata.await_args.args[2] == "B_FLOW"  # type: ignore[union-attr]
-    fe._app.client.users_info.assert_not_awaited()  # type: ignore[union-attr]
+    if not looked_up:
+        fe._app.client.users_info.assert_not_awaited()  # type: ignore[union-attr]
 
 
-@pytest.mark.parametrize(("mode", "cards"), [("ask", 1), ("drop", 0)])
-async def test_an_owner_named_by_an_app_runs_no_turn(monkeypatch, mode, cards):
+@pytest.mark.parametrize("mode", ["ask", "drop", "allow"])
+async def test_an_owner_posting_through_their_app_is_the_owner(monkeypatch, mode):
+    # A live person's own app post is that person's in every mode: no card,
+    # and the turn is theirs.
     monkeypatch.setenv("SLACK_UNLISTED_BOTS", mode)
     fe = _frontend_with_owner()
     await fe._ingest_event(_person_post())
-    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
-    fe._app.client.users_info.assert_not_awaited()  # type: ignore[union-attr]
-    assert len(_cards(fe)) == cards
+    fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
+    assert set(fe._session_sender_ids.values()) == {"U_PERSON"}
+    source = fe._on_message.call_args.kwargs["source_event"]  # type: ignore[union-attr]
+    assert (source.user, source.bot_id) == ("U_PERSON", "B_FLOW")
+    assert _cards(fe) == []
 
 
-async def test_allow_mode_never_lends_an_app_the_person_it_names(monkeypatch):
+async def test_allow_mode_never_lends_an_app_a_closed_account(monkeypatch):
     monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
     fe = _frontend_with_owner()
+    _close_the_account(fe)
     await fe._ingest_event(_person_post())
-    _assert_the_app_spoke_as_itself(fe)
+    _assert_the_app_spoke_as_itself(fe, looked_up=True)
 
 
-async def test_a_card_allow_never_lends_an_app_the_person_it_names():
+async def test_a_card_allow_never_lends_an_app_a_closed_account():
     fe = _frontend_with_owner()
+    _close_the_account(fe)
     await fe._ingest_event(_person_post())
     await fe._on_bot_card_action(_click(_nonce(fe), user={"id": "U_PERSON"}))
-    _assert_the_app_spoke_as_itself(fe)
+    _assert_the_app_spoke_as_itself(fe, looked_up=True)
 
 
 async def test_a_listed_app_speaks_as_itself_too():

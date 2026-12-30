@@ -222,6 +222,28 @@ def test_card_fallback_text_cannot_carry_slack_markup():
     assert "<!channel>" not in approvals.decided_text(card, approvals.ALLOW, APPROVER)
 
 
+async def test_live_person_answers_expire_and_failures_are_cached_briefly():
+    fe = _frontend()
+    fe._app.client.users_info = AsyncMock(
+        side_effect=[
+            RuntimeError("down"),
+            {"user": {"is_bot": False, "deleted": False}},
+            {"user": {"is_bot": True, "deleted": False}},
+        ]
+    )
+    assert await fe._is_live_person("U1") is False
+    assert await fe._is_live_person("U1") is False  # cached, no second call
+    assert fe._app.client.users_info.await_count == 1
+    # Age the failure entry past its TTL: recovery is prompt.
+    live, _expiry = fe._human_user_cache["U1"]
+    fe._human_user_cache["U1"] = (live, time.monotonic() - 1)
+    assert await fe._is_live_person("U1") is True
+    # A success is not permanent either.
+    live, _expiry = fe._human_user_cache["U1"]
+    fe._human_user_cache["U1"] = (live, time.monotonic() - 1)
+    assert await fe._is_live_person("U1") is False
+
+
 async def test_a_failed_record_keeps_the_card_open(monkeypatch):
     fe = _frontend()
     await fe._ingest_event(_post())

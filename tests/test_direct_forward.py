@@ -521,18 +521,22 @@ def _app_post(**fields) -> dict:
 
 
 class TestAppPosts:
-    @pytest.mark.parametrize("sender", [ALLOWED, AGENT, COLLEAGUE, "U_BLOCKED"])
-    async def test_a_mention_is_forwarded_once_and_runs_no_turn(
-        self, fe, forwarded, sender
+    @pytest.mark.parametrize(
+        ("sender", "turns"),
+        [(ALLOWED, 1), (AGENT, 1), (COLLEAGUE, 0), ("U_BLOCKED", 0)],
+    )
+    async def test_a_mention_is_forwarded_once_and_meets_the_person_lists(
+        self, fe, forwarded, sender, turns
     ):
-        # The same reach as a typed message: the sender lists do not matter
-        # to the forward, and none of them lets the post run a turn.
+        # A live person's own app post is that person's: the sender lists do
+        # not matter to the forward, and they decide the turn as for a typed
+        # message.
         await _ingest(fe, _app_post(user=sender))
         await _ingest(fe, _app_post(user=sender))
         assert [(p["reason"], p["sender"]) for _, p in forwarded] == [
             ("mention", sender)
         ]
-        fe._on_message.assert_not_awaited()
+        assert fe._on_message.await_count == turns
 
     @pytest.mark.parametrize("subtype", ["thread_broadcast", "file_share"])
     async def test_a_reply_also_sent_to_the_room_or_with_a_file(
@@ -540,7 +544,7 @@ class TestAppPosts:
     ):
         await _ingest(fe, _app_post(subtype=subtype, thread_ts="50.1"))
         assert len(forwarded) == 1
-        fe._on_message.assert_not_awaited()
+        fe._on_message.assert_awaited_once()
 
     async def test_a_bots_own_post_is_not_forwarded(self, fe, forwarded):
         fe._app.client.users_info = AsyncMock(
@@ -558,7 +562,7 @@ class TestAppPosts:
     async def test_a_group_dm_message(self, fe, forwarded):
         await _ingest(fe, _app_post(channel="G1", channel_type="mpim", text="hi"))
         assert [p["reason"] for _, p in forwarded] == ["mpim"]
-        fe._on_message.assert_not_awaited()
+        fe._on_message.assert_awaited_once()
 
     async def test_a_replayed_copy_takes_the_kind_the_bridge_remembers(
         self, fe, forwarded
@@ -582,7 +586,11 @@ class TestAppPosts:
         self, fe, forwarded, monkeypatch
     ):
         # Forwarded when it is refused and raises the card. The Allow replays
-        # it for its turn, and that copy is not forwarded a second time.
+        # it for its turn, and that copy is not forwarded a second time. The
+        # account is closed, so the post stays the app's and needs the card.
+        fe._app.client.users_info = AsyncMock(
+            return_value={"user": {"name": "gone", "deleted": True}}
+        )
         monkeypatch.setenv("SLACK_UNLISTED_BOTS", "ask")
         monkeypatch.setenv("SLACK_ALERT_TARGET", "C_ALERT")
         monkeypatch.delenv("SLACK_APPROVERS", raising=False)
@@ -609,10 +617,23 @@ class TestAppPosts:
     async def test_every_unlisted_bots_mode_forwards_once(
         self, fe, forwarded, monkeypatch, mode, turns
     ):
+        # A closed account's app stays a bot, so the mode decides its turn.
         monkeypatch.setenv("SLACK_UNLISTED_BOTS", mode)
+        fe._app.client.users_info = AsyncMock(
+            return_value={"user": {"name": "gone", "deleted": True}}
+        )
         await _ingest(fe, _app_post())
         assert len(forwarded) == 1
         assert fe._on_message.await_count == turns
+
+    @pytest.mark.parametrize("mode", ["ask", "drop", "allow"])
+    async def test_no_unlisted_bots_mode_stops_a_live_persons_app_post(
+        self, fe, forwarded, monkeypatch, mode
+    ):
+        monkeypatch.setenv("SLACK_UNLISTED_BOTS", mode)
+        await _ingest(fe, _app_post())
+        assert len(forwarded) == 1
+        fe._on_message.assert_awaited_once()
 
     async def test_a_room_post_that_does_not_mention_the_bot(self, fe, forwarded):
         await _ingest(fe, _app_post(text="unrelated"))
@@ -622,7 +643,6 @@ class TestAppPosts:
         "fields",
         [
             {"user": OWN},  # ours, through any app
-            {"user": OWNER},  # on the skip list
             {"user": SLACKBOT},
             {"user": ""},
             {"user": None},
@@ -633,9 +653,20 @@ class TestAppPosts:
         ],
     )
     async def test_what_is_never_forwarded(self, fe, forwarded, fields):
+        if fields.get("user") == "B_APP":
+            # Slack knows no such user.
+            fe._app.client.users_info = AsyncMock(
+                side_effect=RuntimeError("user_not_found")
+            )
         await _ingest(fe, _app_post(**fields))
         assert forwarded == []
         fe._on_message.assert_not_awaited()
+
+    async def test_a_skipped_senders_app_post_still_runs_its_turn(self, fe, forwarded):
+        # The skip list keeps a sender out of the forward only.
+        await _ingest(fe, _app_post(user=OWNER))
+        assert forwarded == []
+        fe._on_message.assert_awaited_once()
 
     async def test_our_own_app_is_never_forwarded(self, fe, forwarded):
         fe._own_bot_id = "B_APP"
@@ -648,7 +679,7 @@ class TestAppPosts:
         monkeypatch.setattr(direct_forward, "run", run)
         await _ingest(fe, _app_post())
         run.assert_not_awaited()
-        fe._on_message.assert_not_awaited()
+        fe._on_message.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
