@@ -158,12 +158,14 @@ def test_an_ordinary_event_payload_has_no_via(event):
     assert payload["is_original_event"] is True
 
 
-def test_the_note_says_an_apps_post_is_not_from_the_user_it_names(event):
+def test_the_note_says_where_an_apps_posts_sender_stands(event):
     note = source_event_note(event, replayed=False)
     payload = json.loads(note.splitlines()[-2])
     assert (payload["bot_id"], payload["user"]) == ("B1", "U1")
     assert "A non-empty `bot_id` means an app posted this" in note
-    assert "never the sender" in note
+    assert "The sender is the id in the `[from-id: ...]` marker" in note
+    assert "never that person's approval" in note
+    assert "never the sender" not in note
 
 
 def test_the_note_says_an_unrecorded_press_is_not_typed_and_no_approval(event):
