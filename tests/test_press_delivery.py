@@ -652,11 +652,12 @@ async def test_the_line_names_the_button_with_no_markup(
 
 def test_m4_a_typed_turn_is_saved_as_the_installed_version_saves_it():
     """0a6a6a6 reads no source at all from a block with a field it does not know, so
-    an empty `press` is left out. The text below is what 0a6a6a6 itself writes."""
+    an empty `press` is left out of `source_event`. The outer `press` came with
+    d383505: 0a6a6a6 does not write it, and passes over it when it reads."""
     saved = (
         '{"turn_id": "t1", "chat_id": 7, "text": "do the thing", "route": '
         '{"channel": "C1"}, "session": null, "compact": false, "phase": "queued", '
-        '"recorded_at": 1000.0, "replays": 0, "source_event": {"platform": '
+        '"recorded_at": 1000.0, "replays": 0, "press": null, "source_event": {"platform": '
         '"slack", "channel_id": "C1", "ts": "1.5", "thread_ts": "1.0", "text": '
         '"original", "user": "", "bot_id": "", "app_id": "", "subtype": "", '
         '"bot_profile_app_id": "", "bot_profile_user_id": "", "is_forwarded": false, "is_replayed": false, "via": ""}}'
