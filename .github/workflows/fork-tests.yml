@@ -1,0 +1,122 @@
+# The whole test suite of this fork, on throw-away GitHub machines.
+#
+# Starts only on a push to a ci/** branch. Not workflow_dispatch: GitHub offers
+# that only for a workflow on the default branch, and the fork's main stays an
+# exact mirror of upstream. ci.yml pushes only on main, so a ci/** branch
+# starts this file and nothing else.
+#
+# Read-only token, no secrets, every action pinned to the commit ci.yml uses.
+name: fork tests
+
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
+          enable-cache: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Sync dev env
+        run: uv sync --locked
+
+      # The files ci.yml plants and two more: without them boundary cases skip.
+      - name: Plant probe fixtures in the runner home
+        run: |
+          set -euo pipefail
+          plant() {
+            if [ -e "$1" ]; then
+              echo "refusing to overwrite existing $1" >&2
+              exit 1
+            fi
+            mkdir -p "$(dirname "$1")"
+            printf 'not-a-real-credential, planted by CI so the jail has something to deny\n' > "$1"
+          }
+          plant "$HOME/.config/gh/hosts.yml"
+          plant "$HOME/.aws/credentials"
+          plant "$HOME/.ssh/id_rsa"
+          plant "$HOME/.docker/config.json"
+          plant "$HOME/.config/gcloud/credentials.db"
+          plant "$HOME/.sentryclirc"
+          plant "$HOME/.claude-on-the-fly/.env"
+          plant "$HOME/.claude/history.jsonl"
+          plant "$HOME/.claude/CLAUDE.md"
+          plant "$HOME/.codex/history.jsonl"
+          plant "$HOME/.codex/config.toml"
+          mkdir -p "$HOME/.claude/projects"
+
+      # The same six files, serial, as ci.yml's macOS job.
+      - name: Boundary tests, serial
+        timeout-minutes: 10
+        env:
+          COTF_REQUIRE_SEATBELT: "1"
+          COTF_REQUIRE_JAIL: "1"
+        run: |
+          uv run --no-sync pytest -q tests/test_sandbox.py tests/test_sandbox_parity.py \
+            tests/test_parse_sandbox.py tests/test_brokerd.py \
+            tests/test_account_fallback_cli.py tests/test_account_fallback_codex_cli.py \
+            -rs -o faulthandler_timeout=60
+
+      # Upstream runs the rest on Linux only. Here it runs on macOS, the system it
+      # is installed on. Runs even when the step above is red: one push, all reds.
+      - name: Everything else
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: |
+          uv run --no-sync pytest -q -n 4 --ignore=tests/test_sandbox.py \
+            --ignore=tests/test_sandbox_parity.py -rfEs -o faulthandler_timeout=60
+
+  # The same suite in the setting upstream is known to be green in. A test red on
+  # macOS and green here points at the machine, one red on both at the code.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
+          enable-cache: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Sync dev env
+        run: uv sync --locked
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Jail tests, serial
+        env:
+          COTF_REQUIRE_JAIL: "1"
+        run: |
+          timeout 600 uv run --no-sync pytest -q \
+            tests/test_sandbox_jail_live.py tests/test_sandbox_parity.py \
+            tests/test_account_fallback_cli.py tests/test_account_fallback_codex_cli.py \
+            -rs -o faulthandler_timeout=60
+      - name: Everything else
+        if: ${{ !cancelled() }}
+        run: |
+          timeout 900 uv run --no-sync pytest -q -n 4 --ignore=tests/test_sandbox.py \
+            -rfEs -o faulthandler_timeout=60
+      - name: Sandbox probes, serial
+        if: ${{ !cancelled() }}
+        run: timeout 300 uv run --no-sync pytest -q tests/test_sandbox.py -rs -o faulthandler_timeout=60
