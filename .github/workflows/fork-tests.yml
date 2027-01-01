@@ -28,11 +28,16 @@ jobs:
         with:
           version: "0.13.16"
           enable-cache: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
+      # uv's own Python, as on the machine this runs on. setup-python's macOS
+      # build restarts itself as "Python.app/.../Python", a name the daemon
+      # checks do not take for an interpreter.
       - name: Sync dev env
-        run: uv sync --locked
+        env:
+          UV_PYTHON: "3.12"
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          uv sync --locked
+          grep -q "/uv/python/" .venv/pyvenv.cfg
 
       # The files ci.yml plants and two more: without them boundary cases skip.
       - name: Plant probe fixtures in the runner home
