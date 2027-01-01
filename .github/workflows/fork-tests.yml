@@ -37,7 +37,7 @@ jobs:
           UV_PYTHON_PREFERENCE: only-managed
         run: |
           uv sync --locked
-          grep -q "/uv/python/" .venv/pyvenv.cfg
+          grep -q "/uv-python-dir/" .venv/pyvenv.cfg
 
       # The files ci.yml plants and two more: without them boundary cases skip.
       - name: Plant probe fixtures in the runner home
